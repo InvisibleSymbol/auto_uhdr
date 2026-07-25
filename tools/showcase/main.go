@@ -134,7 +134,7 @@ func main() {
 	gmo.NeutralizeHighlights = false
 	gm, meta, err := gainmap.Compute(sdrGridLin, hdrLin, gmo)
 	must(err)
-	uhdr, err := ultrahdr.Encode(base, gm, meta, ultrahdr.DefaultOptions())
+	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(opts))
 	must(err)
 	must(os.WriteFile(out, uhdr, 0o644))
 	if err := ultrahdr.Verify(uhdr); err != nil {
