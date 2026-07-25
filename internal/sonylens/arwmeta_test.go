@@ -8,8 +8,41 @@ import (
 )
 
 // samplePath resolves a sample ARW relative to the repo; tests skip if unavailable.
+// The package lives at <module>/internal/sonylens, and `samples` is a sibling of the
+// module root, so exactly three ".." are needed. See TestSamplePathIsRepoSibling.
 func samplePath(name string) string {
-	return filepath.Join("..", "..", "..", "..", "samples", name)
+	return filepath.Join("..", "..", "..", "samples", name)
+}
+
+// TestSamplePathIsRepoSibling pins samplePath's depth. The sample-based tests below
+// skip when a sample is missing, so an off-by-one in the ".." count makes them skip
+// silently forever instead of failing; this test catches that without needing the
+// samples to be present.
+func TestSamplePathIsRepoSibling(t *testing.T) {
+	// Walk up from the package dir to the directory holding go.mod (the module root).
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	modRoot := wd
+	for {
+		if _, err := os.Stat(filepath.Join(modRoot, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(modRoot)
+		if parent == modRoot {
+			t.Fatalf("no go.mod found above %s", wd)
+		}
+		modRoot = parent
+	}
+	got, err := filepath.Abs(samplePath("DSC01617.ARW"))
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	want := filepath.Join(filepath.Dir(modRoot), "samples", "DSC01617.ARW")
+	if got != want {
+		t.Fatalf("samplePath resolves to %s, want %s (module root %s)", got, want, modRoot)
+	}
 }
 
 func TestReadARW_DSC01617(t *testing.T) {
