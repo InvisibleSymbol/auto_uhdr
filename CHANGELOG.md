@@ -63,6 +63,12 @@ plus a new default rendering and two correctness fixes to the highlight path.
   `inspect` folds in the former `arwmeta` debug tool; `batch` is a native
   worker-pool replacement for the shell script (the script remains for
   POSIX-only environments).
+- `extract-gainmap`: pulls the appended gain-map image back out of an Ultra HDR
+  file, to `<input>_gainmap.jpg` or `-o`. The map is stored in the base image's
+  sensor orientation, so it is rotated to match the base's EXIF orientation and a
+  portrait map comes out upright. Its values are log-encoded gains and render
+  nearly black as-is; `--lift` gamma-brightens it (not colorimetric) and writes a
+  PNG for eyeballing what the map actually covers.
 - Optional vignetting correction (parsed from the ARW profile; default off
   pending on-device validation of the scale factor).
 - Substantially expanded test suite (imaging, color, spline/warp, gainmap
