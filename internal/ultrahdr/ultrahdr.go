@@ -152,9 +152,8 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 			return nil, nil, fmt.Errorf("invalid segment length %d at %d", segLength, i)
 		}
 		seg := base[i:end]
-		if isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker)) {
-			// drop existing XMP/MPF
-		} else {
+		drop := isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker))
+		if !drop {
 			out = append(out, seg...)
 		}
 		i = end
