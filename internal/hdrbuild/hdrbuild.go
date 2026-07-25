@@ -167,10 +167,38 @@ func anchorGains(sdr, raw *imaging.Image) [3]float64 {
 	return k
 }
 
+// logEps keeps the log2 ratios away from the singularity at 0.
+const logEps = 1e-4
+
+// gainLog2 is the one place a boost is measured, and therefore the one place a bad sample can
+// enter the pipeline. It returns log2((num+logEps)/(den+logEps)) clamped to [0, maxStops], with
+// anything non-positive or non-finite mapped to 0.
+//
+// The guard has to live HERE rather than downstream: a single RAW sample below -logEps makes the
+// numerator negative and math.Log2 return NaN, and Go's builtin min/max propagate NaN, so neither
+// xmath.Clamp nor gainmap's own max-tracking can filter it back out. Measured before this guard:
+// one negative pixel in a 64x64 frame drove the gain map's MaxLog2 to NaN and left 0 of 4096
+// encoded bytes non-zero — a structurally valid Ultra HDR file with no HDR in it.
+func gainLog2(num, den, maxStops float64) float64 {
+	n, d := num+logEps, den+logEps
+	if !(n > 0) || !(d > 0) { // false for NaN as well as for <= 0
+		return 0
+	}
+	g := math.Log2(n / d)
+	if math.IsNaN(g) { // e.g. +Inf/+Inf
+		return 0
+	}
+	return xmath.Clamp(g, 0, maxStops)
+}
+
 // softShoulder maps v through a smooth compressive shoulder that asymptotes to vmax (in the log2
 // domain), so values near the ceiling compress rather than hard-clip — highlight detail survives.
+//
+// Every output pixel passes through here, so it doubles as the pipeline's last NaN gate: the
+// guard is written !(v > 0) rather than v <= 0 precisely because the latter is false for NaN and
+// would let one poisoned sample through to the gain map.
 func softShoulder(v, maxStops float64) float64 {
-	if v <= 0 {
+	if !(v > 0) { // false for NaN as well as for <= 0
 		return 0
 	}
 	lv := math.Log2(v)
@@ -276,7 +304,10 @@ func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float
 		// makes this reconstruct the raw value — real detail, sharp, for free. Per-channel keeps
 		// coloured (unclipped) highlights saturated; clipped-highlight colour is cleaned by the
 		// gain map's highlight neutralization.
-		const eps = 1e-4
+		//
+		// Both ratios go through gainLog2, which is where a negative or non-finite RAW sample is
+		// stopped: past this point a NaN is invisible to every min/max in the pipeline.
+		//
 		// The ramp top is deliberately NOT clamped to 1.0: clamping made Threshold >= 1.0 collapse
 		// the smoothstep to a step and deliver FULL boost to pure white, the opposite of the dial's
 		// meaning. Strength is used as given (negatives floored at 0) — coercing 0 to 1.0 made the
@@ -291,7 +322,7 @@ func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float
 				// anchored RAW luminance; its ratio to the SDR luminance is the neutral gain.
 				lR := 0.2126*float64(rawLin.Pix[i])*k[0] + 0.7152*float64(rawLin.Pix[i+1])*k[1] + 0.0722*float64(rawLin.Pix[i+2])*k[2]
 				gate := xmath.Smoothstep(o.Threshold, rampHi, lS)
-				rgLum := xmath.Clamp(math.Log2((lR+eps)/(lS+eps)), 0, o.MaxBoostStops)
+				rgLum := gainLog2(lR, lS, o.MaxBoostStops)
 				// optionally ramp chroma with JPEG brightness so recovery concentrates in clipping.
 				cEff := chroma
 				if o.ChromaTrack {
@@ -300,7 +331,7 @@ func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float
 				for c := range 3 {
 					s := float64(sdrLin.Pix[i+c])
 					rv := float64(rawLin.Pix[i+c]) * k[c]
-					rgC := xmath.Clamp(math.Log2((rv+eps)/(s+eps)), 0, o.MaxBoostStops)
+					rgC := gainLog2(rv, s, o.MaxBoostStops)
 					rg := xmath.Lerp(rgLum, rgC, cEff) // neutral..per-channel
 					rg = logBoostCurve(rg, o.MaxBoostStops, o.BoostCurve)
 					// RAW recovery plus an optional neutral synthetic lift, both under the JPEG gate.
@@ -328,12 +359,11 @@ func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float
 	// Default path (GuideRadiusFrac == 0) is the direct per-channel splice below.
 	var gRec []float64
 	if o.GuideRadiusFrac > 0 {
-		const eps = 1e-6
 		gRec = make([]float64, W*H)
 		for p := range W * H {
 			i := p * 3
 			rY := 0.2126*float64(rawLin.Pix[i])*k[0] + 0.7152*float64(rawLin.Pix[i+1])*k[1] + 0.0722*float64(rawLin.Pix[i+2])*k[2]
-			g := xmath.Clamp(math.Log2(math.Max(rY, eps)/math.Max(luma[p], eps)), 0, o.MaxBoostStops)
+			g := gainLog2(rY, luma[p], o.MaxBoostStops)
 			gRec[p] = g * xmath.Smoothstep(o.RecoverLo, o.RecoverHi, luma[p])
 		}
 		r := int(o.GuideRadiusFrac*float64(W) + 0.5)

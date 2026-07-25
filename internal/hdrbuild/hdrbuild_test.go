@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/imaging"
 )
 
@@ -145,6 +146,114 @@ func TestComputeRejectsMismatchedDimensions(t *testing.T) {
 				t.Fatalf("Build panicked with %v (%T), want ErrDimMismatch", rec, rec)
 			}
 		})
+	}
+}
+
+// TestNegativeRawSampleCannotPoisonTheGainMap pins the NaN-poisoning bug: one RAW sample below
+// -eps made math.Log2 return NaN, and because Go's builtin min/max PROPAGATE NaN, neither
+// xmath.Clamp here nor the max-tracking in gainmap could filter it back out. The gain map's
+// MaxLog2 went NaN and every encoded byte became uint8(NaN) = 0 — a structurally valid Ultra HDR
+// file with no HDR in it. Measured before the fix: MaxLog2 = NaN and 0 of 4096 gain-map bytes
+// non-zero, against 1024 of 4096 for the same scene without the poisoned pixel.
+func TestNegativeRawSampleCannotPoisonTheGainMap(t *testing.T) {
+	// A 64x64 luma ramp with a clipped block on the right, where the RAW keeps real headroom.
+	scene := func() (sdr, raw *imaging.Image) {
+		const W, H = 64, 64
+		sdr, raw = imaging.New(W, H), imaging.New(W, H)
+		for y := range H {
+			for x := range W {
+				i := (y*W + x) * 3
+				s, r := float32(x)/float32(W-1), float32(x)/float32(W-1)
+				if x >= 48 {
+					s, r = 0.98, 3.0
+				}
+				for c := range 3 {
+					sdr.Pix[i+c], raw.Pix[i+c] = s, r
+				}
+			}
+		}
+		return sdr, raw
+	}
+	o := DefaultOptions()
+	o.Mode = ModeRawBoost
+	o.Strength, o.Threshold, o.ChromaStrength = 1.0, 0.5, 0.3
+
+	measure := func(poison bool) (nonZero int, maxLog2 float64) {
+		sdr, raw := scene()
+		if poison {
+			raw.Pix[(10*64+10)*3] = -1e-3 // a single negative sample
+		}
+		hdr, _, err := Compute(sdr, raw, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range hdr.Pix {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("poison=%v: Build emitted a non-finite pixel at %d: %v", poison, i, v)
+			}
+		}
+		gmo := gainmap.DefaultOptions()
+		gmo.MaxBoostStops = o.MaxBoostStops
+		gm, meta, err := gainmap.Compute(sdr, hdr, gmo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range gm.Pix {
+			if b != 0 {
+				nonZero++
+			}
+		}
+		return nonZero, meta.MaxLog2[0]
+	}
+
+	cleanNZ, cleanMax := measure(false)
+	if cleanNZ == 0 {
+		t.Fatalf("control scene produced an all-zero gain map (%d bytes); the test would prove nothing", cleanNZ)
+	}
+	poisonNZ, poisonMax := measure(true)
+	if math.IsNaN(poisonMax) {
+		t.Errorf("one negative RAW sample drove the gain map's MaxLog2 to NaN")
+	}
+	if poisonNZ == 0 {
+		t.Errorf("one negative RAW sample zeroed the whole gain map: %d non-zero bytes, control had %d", poisonNZ, cleanNZ)
+	}
+	if poisonNZ != cleanNZ || math.Abs(poisonMax-cleanMax) > 1e-9 {
+		t.Errorf("the poisoned pixel changed the gain map beyond itself: nonzero %d vs %d, MaxLog2 %v vs %v",
+			poisonNZ, cleanNZ, poisonMax, cleanMax)
+	}
+}
+
+// TestGainLog2RejectsBadSamples covers the guard directly, including the NaN cases xmath.Clamp
+// cannot catch (builtin min/max propagate NaN).
+func TestGainLog2RejectsBadSamples(t *testing.T) {
+	const maxStops = 3.0
+	nan := math.NaN()
+	cases := []struct {
+		name     string
+		num, den float64
+		want     float64
+	}{
+		{"negative raw", -1e-3, 0.5, 0},
+		{"very negative raw", -100, 0.5, 0},
+		{"NaN raw", nan, 0.5, 0},
+		{"NaN sdr", 0.5, nan, 0},
+		{"negative sdr", 0.5, -1e-3, 0},
+		{"both zero", 0, 0, 0},
+		{"no gain", 0.5, 0.5, 0},
+		{"one stop", 1.0 - logEps, 0.5 - logEps, 1},
+		{"clamped at the ceiling", 100, 0.5, maxStops},
+		{"+Inf raw", math.Inf(1), 0.5, maxStops},
+		{"darker raw floors at zero", 0.1, 0.5, 0},
+	}
+	for _, c := range cases {
+		got := gainLog2(c.num, c.den, maxStops)
+		if math.IsNaN(got) {
+			t.Errorf("%s: gainLog2 returned NaN", c.name)
+			continue
+		}
+		if math.Abs(got-c.want) > 1e-9 {
+			t.Errorf("%s: gainLog2(%v, %v) = %v, want %v", c.name, c.num, c.den, got, c.want)
+		}
 	}
 }
 
