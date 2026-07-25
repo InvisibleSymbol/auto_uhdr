@@ -3,6 +3,10 @@ package ultrahdr
 import (
 	"bytes"
 	"encoding/binary"
+	"image/jpeg"
+	"os"
+	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/invis/arw2uhdr/internal/gainmap"
@@ -262,6 +266,47 @@ func decoyMPF(t *testing.T, inScan bool) []byte {
 	binary.BigEndian.PutUint32(out[blobAbs+4+50+16+4:], uint32(len(thumb)))
 	binary.BigEndian.PutUint32(out[blobAbs+4+50+16+8:], uint32(len(out)-endianAbs))
 	return append(out, thumb...)
+}
+
+// ---- real camera data ----
+
+// sampleARWPreview returns a real camera JPEG: the full-size preview image Sony embeds in
+// an ARW, followed by trail bytes of the raw file that really do follow it on disk. That
+// trailer is the honest version of "data after the base's EOI" — no synthetic marker, just
+// the next thing in the file — and the preview itself carries thousands of stuffed FF 00
+// bytes of genuine entropy-coded data for the scan walker to cross.
+//
+// The test skips if the samples are absent. Only the SOI is located here, by asking
+// image/jpeg for the header dimensions of each candidate; where the preview *ends* is
+// deliberately not computed, because that is the thing under test.
+func sampleARWPreview(t *testing.T, trail int) (base []byte, name string) {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join("..", "..", "..", "samples", "*.ARW"))
+	if err != nil || len(paths) == 0 {
+		t.Skip("no sample ARW files present")
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for i := 0; i+3 < len(data); {
+			j := bytes.Index(data[i:], []byte{0xFF, 0xD8, 0xFF})
+			if j < 0 {
+				break
+			}
+			soi := i + j
+			// A JPEG whose header decodes at preview size, not the 160x120 thumbnail.
+			if cfg, err := jpeg.DecodeConfig(bytes.NewReader(data[soi:])); err == nil && cfg.Width >= 1000 {
+				end := min(soi+trail, len(data))
+				return data[soi:end], filepath.Base(p)
+			}
+			i = soi + 2
+		}
+	}
+	t.Skip("no embedded full-size JPEG preview found in the sample ARW files")
+	return nil, ""
 }
 
 // countMarkers reports how many FFxx segments with the given marker appear in the header
