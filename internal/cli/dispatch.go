@@ -1,0 +1,89 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Dispatch routes a command line to the right Run* function and returns its error. It lives
+// here rather than in package main for the reason given in the package doc: so it can be
+// unit-tested. args is the argument list with the program name already stripped.
+func Dispatch(args []string, version string) error {
+	cmd := ""
+	if len(args) > 0 {
+		cmd = args[0]
+	}
+	switch cmd {
+	case "convert":
+		return RunConvert(args[1:])
+	case "batch":
+		return RunBatch(args[1:])
+	case "verify":
+		return RunVerify(args[1:])
+	case "inspect":
+		return RunInspect(args[1:])
+	case "extract-gainmap":
+		return RunExtractGainMap(args[1:])
+	case "version", "--version", "-version":
+		fmt.Println("arw2uhdr", version)
+		return nil
+	case "help", "-h", "--help":
+		Usage(os.Stderr, version)
+		return nil
+	case "":
+		Usage(os.Stderr, version)
+		return &ExitError{Code: ExitUsage}
+	}
+	// An unrecognised first word used to fall straight through to convert, so a typo was
+	// silently read as a filename: `arw2uhdr covnert photo.ARW` reported "cannot read covnert"
+	// and exit 3, because "covnert" became the ARW and the real ARW became the JPEG. Only take
+	// the convert path when the arguments actually look like one.
+	if LooksLikeConvertInvocation(args) {
+		return RunConvert(args)
+	}
+	Usage(os.Stderr, version)
+	return usageErr("unknown command: %s", cmd)
+}
+
+// LooksLikeConvertInvocation reports whether args reads as a bare convert invocation --
+// `arw2uhdr photo.arw`, `arw2uhdr -o out.jpg photo.arw` -- rather than a mistyped command.
+//
+// The test is on the first argument, since that is the word that would otherwise be the
+// command: a leading dash means it is one of convert's flags; a path separator or a file
+// extension means it is a filename (every command is a bare word, and none contains a dot);
+// failing those, an extension-less name still counts if such a file really exists.
+func LooksLikeConvertInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	first := args[0]
+	switch {
+	case strings.HasPrefix(first, "-"):
+		return true
+	case strings.ContainsRune(first, '/'), strings.ContainsRune(first, filepath.Separator):
+		return true
+	case filepath.Ext(first) != "":
+		return true
+	}
+	_, err := os.Stat(first)
+	return err == nil
+}
+
+// Usage writes the top-level help.
+func Usage(w io.Writer, version string) {
+	_, _ = fmt.Fprintf(w, `arw2uhdr %s — Sony ARW + JPEG → Ultra HDR (JPEG_R)
+
+usage:
+  arw2uhdr convert [flags] <input.arw> [input.jpg]   convert a pair (default command)
+  arw2uhdr batch   [flags] <dir|file>...             convert every paired ARW under paths
+  arw2uhdr verify  <file.jpg>                         check a file's Ultra HDR structure
+  arw2uhdr inspect <file.arw>                         print the embedded Sony lens profile
+  arw2uhdr extract-gainmap [-o out] [-lift] <file.jpg>  write out the embedded gain map
+  arw2uhdr version                                    print version
+
+Run "arw2uhdr convert -h" or "arw2uhdr batch -h" for command flags.
+`, version)
+}

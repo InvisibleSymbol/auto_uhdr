@@ -5,6 +5,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 
 	"github.com/invis/arw2uhdr"
@@ -13,15 +14,18 @@ import (
 // ExitCode is the process exit status. The values are a stable scripting contract.
 type ExitCode int
 
+// The published exit codes. The values are fixed; 1 is deliberately absent, so an exit 1 always
+// means an error escaped this mapping. Codes 3-8 ascend with the pipeline, which is what lets
+// batch pick the earliest failing stage when its pairs fail at different points.
 const (
-	ExitOK     ExitCode = 0
-	ExitUsage  ExitCode = 2
-	ExitInput  ExitCode = 3
-	ExitDecode ExitCode = 4
-	ExitLens   ExitCode = 5
-	ExitRender ExitCode = 6
-	ExitEncode ExitCode = 7
-	ExitWrite  ExitCode = 8
+	ExitOK     ExitCode = 0 // success
+	ExitUsage  ExitCode = 2 // bad flags, unknown command, missing arguments
+	ExitInput  ExitCode = 3 // an input file is missing or unreadable
+	ExitDecode ExitCode = 4 // raw develop
+	ExitLens   ExitCode = 5 // embedded lens metadata
+	ExitRender ExitCode = 6 // HDR rendition
+	ExitEncode ExitCode = 7 // gain map + Ultra HDR container
+	ExitWrite  ExitCode = 8 // writing the output
 )
 
 // ExitError pairs an exit code with an optional message for stderr.
@@ -61,4 +65,21 @@ func convertExit(err error) *ExitError {
 		}
 	}
 	return &ExitError{Code: code, Message: err.Error()}
+}
+
+// parseFlags parses args into fs and reports whether the caller should stop.
+//
+// -h/-help is a request that succeeded, not a usage error: flag returns flag.ErrHelp after
+// fs.Usage has already printed, so map that to (stop=true, err=nil) and exit 0. `arw2uhdr -h`
+// has always exited 0 while `arw2uhdr convert -h` exited 2, and main.go points users at exactly
+// that second form. Any other parse failure is ExitUsage with an empty message, because flag has
+// already written the reason and the usage block to fs's output.
+func parseFlags(fs *flag.FlagSet, args []string) (stop bool, err error) {
+	if perr := fs.Parse(args); perr != nil {
+		if errors.Is(perr, flag.ErrHelp) {
+			return true, nil
+		}
+		return true, &ExitError{Code: ExitUsage}
+	}
+	return false, nil
 }

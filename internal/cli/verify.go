@@ -14,8 +14,8 @@ func RunVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON result")
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	if fs.NArg() < 1 {
 		return usageErr("verify: missing <file.jpg>")

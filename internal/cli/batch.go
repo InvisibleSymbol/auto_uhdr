@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/invis/arw2uhdr"
 )
@@ -31,12 +30,16 @@ func RunBatch(args []string) error {
 		fmt.Fprintf(os.Stderr, "usage: arw2uhdr batch [flags] <dir|file>...\n\nflags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	roots := fs.Args()
 	if len(roots) == 0 {
 		return usageErr("batch: missing <dir|file>...")
+	}
+	// The pool size used to be max(*jobs, 1), which turned -j 0 and -j -4 into a silent 1.
+	if *jobs < 1 || *jobs > maxJobs {
+		return usageErr("-j %d out of range: must be in [1, %d]", *jobs, maxJobs)
 	}
 	opts, err := cf.options()
 	if err != nil {
@@ -61,20 +64,45 @@ func RunBatch(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	conv := arw2uhdr.New(opts)
+	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, *jobs, *skip)
+	fmt.Printf("batch: done (%s)\n", tally.summary())
+	return tally.exit()
+}
+
+// pairConverter is the slice of *arw2uhdr.Converter that the batch worker pool actually uses.
+// Naming it lets the tests drive the pool with a fake instead of a 20 MP RAW decode, which is
+// why batch.go had no tests at all.
+type pairConverter interface {
+	Convert(ctx context.Context, in arw2uhdr.Input) (*arw2uhdr.Result, error)
+}
+
+// batchTally records the fate of every discovered pair. The four buckets always sum to the
+// number of pairs, which is the invariant the old "len(pairs) - nFail" arithmetic broke.
+type batchTally struct {
+	ok        int // converted and written
+	failed    int // conv.Convert returned an error
+	skipped   int // -skip-existing found the output already there
+	abandoned int // never started: the context was cancelled before we got to it
+	code      ExitCode
+}
+
+// runBatchPairs converts pairs with a bounded worker pool and tallies the outcomes.
+func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Input, jobs int, skip bool) batchTally {
 	var (
-		wg     sync.WaitGroup
-		mu     sync.Mutex
-		failed atomic.Int64
-		sem    = make(chan struct{}, max(*jobs, 1))
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		t       batchTally
+		skipped int // main goroutine only, so it needs no lock
+		sem     = make(chan struct{}, jobs)
 	)
 	for _, in := range pairs {
 		if ctx.Err() != nil {
 			break
 		}
-		if *skip {
+		if skip {
 			if _, err := os.Stat(in.Output); err == nil {
 				fmt.Printf("SKIP  %s\n", filepath.Base(in.Output))
+				skipped++
 				continue
 			}
 		}
@@ -87,30 +115,79 @@ func RunBatch(args []string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				failed.Add(1)
+				t.failed++
+				t.note(convertExit(err).Code)
 				fmt.Fprintf(os.Stderr, "FAIL  %s: %v\n", filepath.Base(in.ARW), err)
 				return
 			}
+			t.ok++
 			fmt.Printf("OK    %s -> %s (%.1fs)\n", filepath.Base(in.ARW), filepath.Base(res.Output), float64(res.ElapsedMs)/1000)
 		}(in)
 	}
 	wg.Wait()
 
-	nFail := failed.Load()
-	fmt.Printf("batch: done (%d ok, %d failed)\n", int64(len(pairs))-nFail, nFail)
-	if nFail > 0 {
-		return &ExitError{Code: ExitEncode, Message: ""}
+	t.skipped = skipped
+	// Whatever is left never ran: the loop broke out on a cancelled context.
+	t.abandoned = len(pairs) - t.ok - t.failed - t.skipped
+	return t
+}
+
+// note folds one failure's exit code into the tally, keeping the numerically lowest.
+//
+// The codes ascend with the pipeline (3 input, 4 decode, 5 lens, 6 render, 7 encode, 8 write),
+// so the lowest is the earliest stage to break -- the first thing worth fixing -- and, unlike
+// "whichever worker finished first", it does not depend on how the pool happened to schedule.
+// A batch of 200 files reports the same code on every run.
+func (t *batchTally) note(code ExitCode) {
+	if t.code == ExitOK || code < t.code {
+		t.code = code
 	}
-	return nil
+}
+
+// summary renders the counts, mentioning the skipped and abandoned buckets only when they are
+// non-empty so the ordinary line stays short.
+func (t batchTally) summary() string {
+	s := fmt.Sprintf("%d ok, %d failed", t.ok, t.failed)
+	if t.skipped > 0 {
+		s += fmt.Sprintf(", %d skipped", t.skipped)
+	}
+	if t.abandoned > 0 {
+		s += fmt.Sprintf(", %d not started: interrupted", t.abandoned)
+	}
+	return s
+}
+
+// exit maps the tally to the process exit status.
+//
+// Anything that did not convert is a non-zero exit: reporting 0 after abandoning half a run on
+// Ctrl-C is the same lie as counting those pairs as ok. Failures carry their own stage code
+// (see note); a run interrupted with no per-pair failure falls back to ExitEncode, which is
+// what batch returned for every failure before, so no code outside the published contract can
+// appear and scripts testing for 7 keep working.
+func (t batchTally) exit() error {
+	if t.failed == 0 && t.abandoned == 0 {
+		return nil
+	}
+	code := t.code
+	if code == ExitOK {
+		code = ExitEncode
+	}
+	return &ExitError{Code: code, Message: ""}
 }
 
 // discoverPairs walks roots for *.arw files that have a sibling JPEG, returning
 // sorted, de-duplicated Input records.
 func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 	seen := map[string]bool{}
+	// outFrom records which ARW claimed each output path. -o DIR flattens every pair onto
+	// filepath.Base, so two cards holding DSC01617.ARW used to race for one output file: the
+	// run reported both as ok and left one of them behind. Refuse instead of guessing which
+	// one the user meant -- silently renaming would break the ARW->output mapping scripts rely on.
+	outFrom := map[string]string{}
 	var pairs []arw2uhdr.Input
+	var collision error
 	add := func(arw string) {
-		if seen[arw] {
+		if seen[arw] || collision != nil {
 			return
 		}
 		jpg := inferJPEG(arw)
@@ -122,6 +199,12 @@ func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 		if outDir != "" {
 			out = filepath.Join(outDir, filepath.Base(out))
 		}
+		if prev, dup := outFrom[out]; dup {
+			collision = fmt.Errorf("%s and %s would both be written to %s; "+
+				"run them separately, or drop -o to write next to each JPEG", prev, arw, out)
+			return
+		}
+		outFrom[out] = arw
 		pairs = append(pairs, arw2uhdr.Input{ARW: arw, JPEG: jpg, Output: out})
 	}
 	for _, root := range roots {
@@ -142,11 +225,20 @@ func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 			if !d.IsDir() && isARW(path) {
 				add(path)
 			}
+			if collision != nil {
+				return filepath.SkipAll
+			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
+		if collision != nil {
+			break
+		}
+	}
+	if collision != nil {
+		return nil, collision
 	}
 	slices.SortFunc(pairs, func(a, b arw2uhdr.Input) int { return strings.Compare(a.ARW, b.ARW) })
 	return pairs, nil

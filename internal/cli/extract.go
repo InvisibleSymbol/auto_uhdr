@@ -25,8 +25,8 @@ func RunExtractGainMap(args []string) error {
 	fs.SetOutput(os.Stderr)
 	out := fs.String("o", "", "output path (default: <input>_gainmap.jpg, or .png with -lift)")
 	lift := fs.Bool("lift", false, "gamma-brighten for visibility and write a PNG (not colorimetric)")
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	if fs.NArg() < 1 {
 		return usageErr("extract-gainmap: missing <file.jpg>")
@@ -84,8 +84,13 @@ func RunExtractGainMap(args []string) error {
 	if err != nil {
 		return &ExitError{Code: ExitWrite, Message: err.Error()}
 	}
-	defer f.Close()
 	if err := png.Encode(f, orientImage(lifted, orient)); err != nil {
+		_ = f.Close()
+		return &ExitError{Code: ExitWrite, Message: err.Error()}
+	}
+	// Close is checked rather than deferred: on a full or remote filesystem it is where the
+	// write can still fail, and a dropped error there would print "wrote X" over a bad file.
+	if err := f.Close(); err != nil {
 		return &ExitError{Code: ExitWrite, Message: err.Error()}
 	}
 	liftMsg := "(brightened for visibility)"

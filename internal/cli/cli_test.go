@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/invis/arw2uhdr"
@@ -119,5 +120,23 @@ func TestRegisterConvertFlags(t *testing.T) {
 	o2, _ := r2()
 	if o2.Strength != arw2uhdr.DefaultOptions().Strength {
 		t.Errorf("defaults diverge: %+v", o2)
+	}
+}
+
+// TestStrengthHelpIsModeDependent pins the fix for a help string that described
+// --strength as "display boost in stops at the plateau (0 = pure recovery)":
+// wrong in raw mode (it is a dimensionless multiplier there) and wrong about 0.
+func TestStrengthHelpIsModeDependent(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	var cf convertFlags
+	cf.register(fs)
+	usage := fs.Lookup("strength").Usage
+	for _, want := range []string{"raw mode", "multiplier", "highlight mode", "stops", "0 = no boost"} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("--strength help %q is missing %q", usage, want)
+		}
+	}
+	if strings.Contains(usage, "pure recovery") {
+		t.Errorf("--strength help still claims %q; 0 means no boost, not pure recovery: %q", "pure recovery", usage)
 	}
 }
