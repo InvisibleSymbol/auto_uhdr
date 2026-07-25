@@ -45,7 +45,8 @@ func RegisterConvertFlags(fs *flag.FlagSet) func() (arw2uhdr.Options, error) {
 func (c *convertFlags) register(fs *flag.FlagSet) {
 	d := arw2uhdr.DefaultOptions()
 	fs.StringVar(&c.hdrMode, "hdr-mode", "raw", "raw | highlight | develop")
-	fs.Float64Var(&c.strength, "strength", d.Strength, "display boost in stops at the plateau (0 = pure recovery)")
+	fs.Float64Var(&c.strength, "strength", d.Strength,
+		"boost scale; raw mode: multiplier on the measured RAW/JPEG gain (1 = as measured), highlight mode: stops at the plateau. 0 = no boost in both")
 	fs.Float64Var(&c.threshold, "threshold", d.Threshold, "SDR luma where the boost ramp begins (lower = more of the image)")
 	fs.Float64Var(&c.rampWidth, "ramp-width", d.RampWidth, "luma span over which the boost reaches full strength")
 	fs.Float64Var(&c.maxBoost, "max-boost", d.MaxBoost, "ceiling on total boost, stops (soft shoulder)")
