@@ -104,6 +104,30 @@ func TestConvertWrapsStageError(t *testing.T) {
 	}
 }
 
+// TestRendererRejectsMismatchedInputsInsteadOfCrashing covers the library seam the review flagged:
+// a caller wiring its own stages can hand the renderer a RAW that does not match the SDR. That
+// used to index out of range inside an imaging.ParallelBands worker, which no recover() can catch
+// — the host process died. It must be an ordinary error now.
+func TestRendererRejectsMismatchedInputsInsteadOfCrashing(t *testing.T) {
+	r := arw2uhdr.NewRawBoostRenderer(arw2uhdr.DefaultOptions())
+	white := func(w, h int) *arw2uhdr.Image {
+		im := &arw2uhdr.Image{W: w, H: h, Pix: make([]float32, w*h*3)}
+		for i := range im.Pix {
+			im.Pix[i] = 1.0 // outside the anchor window, so the read happens in the parallel loop
+		}
+		return im
+	}
+	for _, c := range []struct{ sw, sh, rw, rh int }{{64, 64, 32, 32}, {32, 32, 64, 64}} {
+		hdr, err := r.Render(context.Background(), white(c.sw, c.sh), white(c.rw, c.rh))
+		if err == nil {
+			t.Errorf("%dx%d sdr with %dx%d raw returned no error (hdr=%v)", c.sw, c.sh, c.rw, c.rh, hdr)
+		}
+		if hdr != nil {
+			t.Errorf("%dx%d sdr with %dx%d raw returned an image alongside the error", c.sw, c.sh, c.rw, c.rh)
+		}
+	}
+}
+
 func TestConvertHonoursCancellation(t *testing.T) {
 	dir := t.TempDir()
 	jpg := filepath.Join(dir, "in.jpg")

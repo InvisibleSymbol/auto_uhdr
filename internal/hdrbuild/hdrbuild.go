@@ -31,12 +31,18 @@
 package hdrbuild
 
 import (
+	"errors"
 	"math"
 	"slices"
 
 	"github.com/invis/arw2uhdr/internal/imaging"
 	"github.com/invis/arw2uhdr/internal/xmath"
 )
+
+// ErrDimMismatch is returned when the SDR and RAW images differ in size. The two
+// are indexed with a single shared offset, so a mismatch is a caller error, not
+// something to render around.
+var ErrDimMismatch = errors.New("hdrbuild: sdr and raw dimensions differ")
 
 // Mode selects the HDR-derivation strategy.
 type Mode int
@@ -225,9 +231,31 @@ func guidedFilter(I, p []float64, w, h, r int, eps float64) []float64 {
 	return out
 }
 
-// Build produces the HDR-linear image. sdrLin and rawLin must be the same dimensions
-// (rawLin already lens-corrected and registered to the JPEG grid), both scene/display-linear.
+// Build produces the HDR-linear image, panicking on input [Compute] rejects.
+//
+// It is the historical signature and is kept for callers that construct both images themselves
+// and cannot get the dimensions wrong. Anything taking images from elsewhere — in particular a
+// library caller supplying its own renderer inputs — should call [Compute] and handle the error.
 func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64) {
+	hdr, k, err := Compute(sdrLin, rawLin, o)
+	if err != nil {
+		panic(err)
+	}
+	return hdr, k
+}
+
+// Compute produces the HDR-linear image. sdrLin and rawLin must be the same dimensions
+// (rawLin already lens-corrected and registered to the JPEG grid), both scene/display-linear;
+// a mismatched pair returns [ErrDimMismatch].
+//
+// The check is not decorative. The two images share one pixel offset, so a mismatch either reads
+// out of bounds — and it does so inside an [imaging.ParallelBands] worker, where the panic used to
+// kill the process outright — or, when rawLin is the larger of the two, silently renders a
+// misaligned frame with no error at all.
+func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64, error) {
+	if sdrLin.W != rawLin.W || sdrLin.H != rawLin.H {
+		return nil, [3]float64{}, ErrDimMismatch
+	}
 	W, H := sdrLin.W, sdrLin.H
 	k := anchorGains(sdrLin, rawLin)
 	out := imaging.New(W, H)
@@ -237,7 +265,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 			v := float64(rawLin.Pix[i]) * k[i%3]
 			out.Pix[i] = float32(softShoulder(v, o.MaxBoostStops))
 		}
-		return out, k
+		return out, k, nil
 	}
 
 	if o.Mode == ModeRawBoost {
@@ -281,7 +309,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 				}
 			}
 		})
-		return out, k
+		return out, k, nil
 	}
 
 	// SDR luma drives the recovery gate and boost ramp.
@@ -349,5 +377,5 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 			}
 		}
 	})
-	return out, k
+	return out, k, nil
 }

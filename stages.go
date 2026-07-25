@@ -110,7 +110,10 @@ func (r hdrRenderer) Render(ctx context.Context, sdrLinear, rawLinear *Image) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	hdr, _ := hdrbuild.Build(sdrLinear, rawLinear, r.opts)
+	hdr, _, err := hdrbuild.Compute(sdrLinear, rawLinear, r.opts)
+	if err != nil {
+		return nil, err
+	}
 	return hdr, nil
 }
 

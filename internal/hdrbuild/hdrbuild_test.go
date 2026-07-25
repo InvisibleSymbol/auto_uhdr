@@ -1,6 +1,7 @@
 package hdrbuild
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -91,6 +92,59 @@ func TestRawBoostGatesShadowsLiftsHighlights(t *testing.T) {
 	}
 	if m := hdr.Pix[(3*W+3)*3]; math.Abs(float64(m)-0.4) > 0.02 { // midtone untouched
 		t.Errorf("midtone changed: %v", m)
+	}
+}
+
+// TestComputeRejectsMismatchedDimensions pins the fix for a crash that a library caller could not
+// defend against. sdrLin and rawLin share one pixel offset, so a mismatch either indexes out of
+// bounds — and it did so inside an imaging.ParallelBands worker, where the panic killed the whole
+// process rather than unwinding to the caller's recover() — or, when the RAW is the larger image,
+// silently rendered a misaligned frame and reported no error at all. Measured before the fix:
+// exit status 2 with "panic: runtime error: index out of range [6144] with length 3072" for the
+// first case, and a clean 32x32 result for the second.
+func TestComputeRejectsMismatchedDimensions(t *testing.T) {
+	fill := func(im *imaging.Image, v float32) *imaging.Image {
+		for i := range im.Pix {
+			im.Pix[i] = v
+		}
+		return im
+	}
+	cases := []struct {
+		name     string
+		sdr, raw *imaging.Image
+	}{
+		// All-white SDR is deliberate: anchorGains skips pixels outside 0.12..0.90 luma, so it
+		// never touches the RAW here and the out-of-range read happens in the parallel loop.
+		{"raw smaller, white sdr", fill(imaging.New(64, 64), 1.0), fill(imaging.New(32, 32), 1.0)},
+		{"raw smaller, mid sdr", fill(imaging.New(64, 64), 0.5), fill(imaging.New(32, 32), 0.5)},
+		{"raw bigger", fill(imaging.New(32, 32), 0.5), fill(imaging.New(64, 64), 0.5)},
+		{"same pixel count, different shape", fill(imaging.New(64, 16), 0.5), fill(imaging.New(16, 64), 0.5)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, mode := range []Mode{ModeHighlight, ModeRawBoost, ModeDevelop} {
+				o := DefaultOptions()
+				o.Mode = mode
+				hdr, _, err := Compute(c.sdr, c.raw, o)
+				if !errors.Is(err, ErrDimMismatch) {
+					t.Fatalf("mode %d: err = %v, want ErrDimMismatch", mode, err)
+				}
+				if hdr != nil {
+					t.Errorf("mode %d: got an image alongside the error", mode)
+				}
+			}
+			// Build keeps the old signature, so it reports the same input error as a panic —
+			// but on the CALLER's goroutine, where recover() can see it.
+			var rec any
+			func() {
+				defer func() { rec = recover() }()
+				_, _ = Build(c.sdr, c.raw, DefaultOptions())
+			}()
+			err, _ := rec.(error)
+			if !errors.Is(err, ErrDimMismatch) {
+				t.Fatalf("Build panicked with %v (%T), want ErrDimMismatch", rec, rec)
+			}
+		})
 	}
 }
 
