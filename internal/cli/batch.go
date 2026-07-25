@@ -112,9 +112,15 @@ func RunBatch(args []string) error {
 // sorted, de-duplicated Input records.
 func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 	seen := map[string]bool{}
+	// outFrom records which ARW claimed each output path. -o DIR flattens every pair onto
+	// filepath.Base, so two cards holding DSC01617.ARW used to race for one output file: the
+	// run reported both as ok and left one of them behind. Refuse instead of guessing which
+	// one the user meant -- silently renaming would break the ARW->output mapping scripts rely on.
+	outFrom := map[string]string{}
 	var pairs []arw2uhdr.Input
+	var collision error
 	add := func(arw string) {
-		if seen[arw] {
+		if seen[arw] || collision != nil {
 			return
 		}
 		jpg := inferJPEG(arw)
@@ -126,6 +132,12 @@ func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 		if outDir != "" {
 			out = filepath.Join(outDir, filepath.Base(out))
 		}
+		if prev, dup := outFrom[out]; dup {
+			collision = fmt.Errorf("%s and %s would both be written to %s; "+
+				"run them separately, or drop -o to write next to each JPEG", prev, arw, out)
+			return
+		}
+		outFrom[out] = arw
 		pairs = append(pairs, arw2uhdr.Input{ARW: arw, JPEG: jpg, Output: out})
 	}
 	for _, root := range roots {
@@ -146,11 +158,20 @@ func discoverPairs(roots []string, outDir string) ([]arw2uhdr.Input, error) {
 			if !d.IsDir() && isARW(path) {
 				add(path)
 			}
+			if collision != nil {
+				return filepath.SkipAll
+			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
+		if collision != nil {
+			break
+		}
+	}
+	if collision != nil {
+		return nil, collision
 	}
 	slices.SortFunc(pairs, func(a, b arw2uhdr.Input) int { return strings.Compare(a.ARW, b.ARW) })
 	return pairs, nil
