@@ -12,6 +12,20 @@
 //	logRecovery = (encoded/255)^(1/gamma)
 //	logBoost    = minLog2*(1-logRecovery) + maxLog2*logRecovery
 //	HDR         = (SDR + offSdr) * 2^(logBoost*weight) - offHdr
+//
+// # Non-finite input
+//
+// Every gain this package derives is sanitized before it is reduced: a NaN or ±Inf
+// pixel gain is folded to 0 ("no boost", the value that makes a player show the SDR
+// sample untouched). This is not cosmetic. Go's builtin min/max propagate NaN, and so
+// do xmath.Clamp/Clamp01 which are built on them, so without the fold a single poisoned
+// sample survives the per-channel max reduction, turns [Metadata.MaxLog2] into NaN, and
+// every encoded byte becomes uint8(NaN) = 0 — a structurally valid gain map containing
+// no HDR at all, plus a `GainMapMax="NaN"` in the emitted XMP. Folding at the sample
+// keeps the damage local: one bad sample costs one bad sample. [Compute] therefore
+// guarantees a fully finite [Metadata] for any input, and [Reconstruct] likewise
+// sanitizes the metadata handed to it so a gain map parsed from a third-party file
+// cannot produce NaN pixels.
 package gainmap
 
 import (
@@ -66,6 +80,54 @@ func DefaultOptions() Options {
 		NeutralizeHighlights: true, NeutralizeLo: 0.90, NeutralizeHi: 0.97}
 }
 
+// isFinite reports whether v is a real number: neither NaN nor ±Inf.
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// finiteOr returns v when it is finite and fallback otherwise. Needed because the builtin
+// min/max (and therefore xmath.Clamp/Clamp01) propagate NaN rather than reject it.
+func finiteOr(v, fallback float64) float64 {
+	if isFinite(v) {
+		return v
+	}
+	return fallback
+}
+
+// finite3 folds every non-finite element of a per-channel gain triple to 0 ("no boost").
+func finite3(g [3]float64) [3]float64 {
+	for c := range 3 {
+		g[c] = finiteOr(g[c], 0)
+	}
+	return g
+}
+
+// normalize replaces out-of-domain and non-finite option values with their defaults. A
+// NaN Gamma alone would make every encoded byte uint8(NaN) = 0, so this is not merely
+// tidiness: it is what lets Compute promise a well-formed result for any input.
+func (o *Options) normalize() {
+	d := DefaultOptions()
+	if !isFinite(o.Gamma) || o.Gamma <= 0 {
+		o.Gamma = d.Gamma
+	}
+	if o.ScaleFactor < 1 {
+		o.ScaleFactor = 1
+	}
+	if !isFinite(o.OffsetSDR) || o.OffsetSDR < 0 {
+		o.OffsetSDR = d.OffsetSDR
+	}
+	if !isFinite(o.OffsetHDR) || o.OffsetHDR < 0 {
+		o.OffsetHDR = d.OffsetHDR
+	}
+	if !isFinite(o.MaxBoostStops) {
+		o.MaxBoostStops = 0 // 0 => derive the cap from the data
+	}
+	if !isFinite(o.SmoothFrac) {
+		o.SmoothFrac = 0
+	}
+	if !isFinite(o.NeutralizeLo) || !isFinite(o.NeutralizeHi) {
+		o.NeutralizeLo, o.NeutralizeHi = d.NeutralizeLo, d.NeutralizeHi
+	}
+}
+
 // Metadata is the hdrgm gain-map metadata (log2 domain).
 type Metadata struct {
 	MultiChannel bool
@@ -77,6 +139,25 @@ type Metadata struct {
 	CapacityMin  float64 // log2(min display boost)
 	CapacityMax  float64 // log2(max display boost) = max of MaxLog2
 	BaseIsHDR    bool
+}
+
+// sanitized returns a copy of m with every field forced finite and in-domain. Metadata
+// reaching [Reconstruct] may have been parsed out of a foreign file's XMP, where a NaN
+// or a zero Gamma would otherwise turn every reconstructed pixel into NaN.
+func (m Metadata) sanitized() Metadata {
+	d := DefaultOptions()
+	for c := range 3 {
+		m.MinLog2[c] = finiteOr(m.MinLog2[c], 0)
+		m.MaxLog2[c] = finiteOr(m.MaxLog2[c], 0)
+		if !isFinite(m.Gamma[c]) || m.Gamma[c] <= 0 {
+			m.Gamma[c] = d.Gamma
+		}
+		m.OffsetSDR[c] = finiteOr(m.OffsetSDR[c], d.OffsetSDR)
+		m.OffsetHDR[c] = finiteOr(m.OffsetHDR[c], d.OffsetHDR)
+	}
+	m.CapacityMin = finiteOr(m.CapacityMin, 0)
+	m.CapacityMax = finiteOr(m.CapacityMax, 0)
+	return m
 }
 
 // GainMap holds the quantized gain-map image.
@@ -100,12 +181,7 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 	if sdr.W != hdr.W || sdr.H != hdr.H {
 		return nil, Metadata{}, ErrDimMismatch
 	}
-	if o.Gamma <= 0 {
-		o.Gamma = 1.0
-	}
-	if o.ScaleFactor < 1 {
-		o.ScaleFactor = 1
-	}
+	o.normalize()
 	W, H := sdr.W, sdr.H
 	nCh := 1
 	if o.MultiChannel {
@@ -118,11 +194,15 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 	// gainsAt returns the per-channel log2 gains at source pixel offset i, applying
 	// highlight neutralization when enabled. Single-channel returns the luminance
 	// gain in element 0. Both passes use it, so maxLog2 always bounds the encoded gains.
+	//
+	// Every return is routed through finite3: a non-finite pixel (a NaN from a negative
+	// value upstream, a ±Inf from a zero or infinite one) has no meaningful boost, and
+	// letting one through would poison maxObs for the entire image — see the package doc.
 	gainsAt := func(i int) [3]float64 {
 		if !o.MultiChannel {
-			return [3]float64{gainLog2(
+			return finite3([3]float64{gainLog2(
 				lum(sdr.Pix[i], sdr.Pix[i+1], sdr.Pix[i+2]),
-				lum(hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))}
+				lum(hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))})
 		}
 		var g [3]float64
 		if o.NeutralizeHighlights {
@@ -132,12 +212,12 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 			for c := range 3 {
 				g[c] = xmath.Lerp(gainLog2(float64(sdr.Pix[i+c]), float64(hdr.Pix[i+c])), gLum, w)
 			}
-			return g
+			return finite3(g)
 		}
 		for c := range 3 {
 			g[c] = gainLog2(float64(sdr.Pix[i+c]), float64(hdr.Pix[i+c]))
 		}
-		return g
+		return finite3(g)
 	}
 
 	// Pass 1: max observed (possibly neutralized) gain per channel -> maxLog2. Rows
@@ -280,6 +360,8 @@ func binIndex(full, gmDim, sf int) []int {
 func Reconstruct(sdr *imaging.Image, gm *GainMap, meta Metadata, weight float64) *imaging.Image {
 	W, H := sdr.W, sdr.H
 	out := imaging.New(W, H)
+	meta = meta.sanitized()
+	weight = finiteOr(weight, 0)
 	rowBin := binIndex(H, gm.H, gm.ScaleFactor)
 	colBin := binIndex(W, gm.W, gm.ScaleFactor)
 	imaging.ParallelRows(H, func(y0, y1 int) {
@@ -298,7 +380,7 @@ func Reconstruct(sdr *imaging.Image, gm *GainMap, meta Metadata, weight float64)
 					lr := math.Pow(enc, 1.0/meta.Gamma[ci])
 					logBoost := meta.MinLog2[ci]*(1-lr) + meta.MaxLog2[ci]*lr
 					h := (float64(sdr.Pix[i+c])+meta.OffsetSDR[ci])*math.Exp2(logBoost*weight) - meta.OffsetHDR[ci]
-					out.Pix[i+c] = float32(max(h, 0))
+					out.Pix[i+c] = float32(max(finiteOr(h, 0), 0))
 				}
 			}
 		}

@@ -143,6 +143,230 @@ func TestMultiChannelRoundTrip(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Non-finite input (finding: one negative RAW pixel zeroed the entire gain map).
+// ---------------------------------------------------------------------------
+
+// A single non-finite sample must not escape its own pixel. Before the fix, one NaN
+// survived `localMax[c] = max(localMax[c], g[c])` (builtin max propagates NaN), made
+// MaxLog2 NaN, and turned every encoded byte into uint8(NaN) = 0: measured 0 of 4096
+// bytes nonzero and `hdrgm:GainMapMax="NaN"` in the emitted XMP.
+func TestNonFiniteSampleDoesNotZeroTheMap(t *testing.T) {
+	const W, H = 64, 64
+	build := func() (sdr, hdr *imaging.Image) {
+		sdr, hdr = imaging.New(W, H), imaging.New(W, H)
+		for p := range W * H {
+			v := float32(p%255+1) / 255 * 0.8
+			for c := range 3 {
+				sdr.Pix[p*3+c] = v
+				hdr.Pix[p*3+c] = v * 2 // a uniform +1 stop everywhere
+			}
+		}
+		return sdr, hdr
+	}
+	clean, cleanHDR := build()
+	_, cleanMeta, err := Compute(clean, cleanHDR, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	poisons := []struct {
+		name string
+		val  float32
+	}{
+		{"NaN", float32(math.NaN())},
+		{"+Inf", float32(math.Inf(1))},
+		{"-Inf", float32(math.Inf(-1))},
+	}
+	for _, poison := range poisons {
+		name, bad := poison.name, poison.val
+		for _, side := range []string{"hdr", "sdr"} {
+			for _, multi := range []bool{false, true} {
+				o := DefaultOptions()
+				o.MultiChannel = multi
+				sdr, hdr := build()
+				if side == "hdr" {
+					hdr.Pix[100*3+1] = bad
+				} else {
+					sdr.Pix[100*3+1] = bad
+				}
+				gm, meta, err := Compute(sdr, hdr, o)
+				if err != nil {
+					t.Fatalf("%s in %s (multi=%v): Compute failed: %v", name, side, multi, err)
+				}
+				for c := range 3 {
+					fields := []struct {
+						label string
+						v     float64
+					}{
+						{"MaxLog2", meta.MaxLog2[c]}, {"MinLog2", meta.MinLog2[c]}, {"Gamma", meta.Gamma[c]},
+						{"OffsetSDR", meta.OffsetSDR[c]}, {"OffsetHDR", meta.OffsetHDR[c]},
+					}
+					for _, f := range fields {
+						if math.IsNaN(f.v) || math.IsInf(f.v, 0) {
+							t.Fatalf("%s in %s (multi=%v): meta.%s[%d] = %v; a non-finite sample "+
+								"escaped into the metadata and would be written to XMP verbatim", name, side, multi, f.label, c, f.v)
+						}
+					}
+				}
+				if math.IsNaN(meta.CapacityMax) || math.IsInf(meta.CapacityMax, 0) {
+					t.Fatalf("%s in %s (multi=%v): meta.CapacityMax = %v", name, side, multi, meta.CapacityMax)
+				}
+				nz := 0
+				for _, b := range gm.Pix {
+					if b != 0 {
+						nz++
+					}
+				}
+				if frac := float64(nz) / float64(len(gm.Pix)); frac < 0.95 {
+					t.Fatalf("%s in %s (multi=%v): only %d of %d gain-map bytes are nonzero (%.1f%%); "+
+						"one bad sample flattened the whole map", name, side, multi, nz, len(gm.Pix), 100*frac)
+				}
+				if d := math.Abs(meta.MaxLog2[0] - cleanMeta.MaxLog2[0]); d > 0.02 {
+					t.Fatalf("%s in %s (multi=%v): MaxLog2=%.5f, clean run gives %.5f (drift %.5f)",
+						name, side, multi, meta.MaxLog2[0], cleanMeta.MaxLog2[0], d)
+				}
+			}
+		}
+	}
+}
+
+// Non-finite Options must not be able to produce an all-zero map or NaN metadata either:
+// a NaN Gamma alone made math.Pow return NaN for every sample.
+func TestNonFiniteOptionsAreNormalized(t *testing.T) {
+	const W, H = 8, 8
+	sdr, hdr := imaging.New(W, H), imaging.New(W, H)
+	for i := range W * H * 3 {
+		sdr.Pix[i] = 0.4
+		hdr.Pix[i] = 0.8
+	}
+	nan, inf := math.NaN(), math.Inf(1)
+	cases := []struct {
+		name   string
+		mutate func(*Options)
+	}{
+		{"Gamma=NaN", func(o *Options) { o.Gamma = nan }},
+		{"Gamma=+Inf", func(o *Options) { o.Gamma = inf }},
+		{"Gamma=0", func(o *Options) { o.Gamma = 0 }},
+		{"OffsetSDR=NaN", func(o *Options) { o.OffsetSDR = nan }},
+		{"OffsetHDR=NaN", func(o *Options) { o.OffsetHDR = nan }},
+		{"MaxBoostStops=NaN", func(o *Options) { o.MaxBoostStops = nan }},
+		{"SmoothFrac=NaN", func(o *Options) { o.SmoothFrac = nan }},
+		{"NeutralizeLo=NaN", func(o *Options) { o.MultiChannel = true; o.NeutralizeLo = nan }},
+	}
+	for _, tc := range cases {
+		name := tc.name
+		o := DefaultOptions()
+		tc.mutate(&o)
+		gm, meta, err := Compute(sdr, hdr, o)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for c := range 3 {
+			if v := meta.MaxLog2[c]; math.IsNaN(v) || math.IsInf(v, 0) {
+				t.Fatalf("%s: meta.MaxLog2[%d] = %v", name, c, v)
+			}
+			if v := meta.Gamma[c]; math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				t.Fatalf("%s: meta.Gamma[%d] = %v", name, c, v)
+			}
+			if v := meta.OffsetSDR[c]; math.IsNaN(v) || math.IsInf(v, 0) {
+				t.Fatalf("%s: meta.OffsetSDR[%d] = %v", name, c, v)
+			}
+			if v := meta.OffsetHDR[c]; math.IsNaN(v) || math.IsInf(v, 0) {
+				t.Fatalf("%s: meta.OffsetHDR[%d] = %v", name, c, v)
+			}
+		}
+		nz := 0
+		for _, b := range gm.Pix {
+			if b != 0 {
+				nz++
+			}
+		}
+		if nz == 0 {
+			t.Fatalf("%s: every gain-map byte is 0; a +1-stop boost was encoded as no boost at all", name)
+		}
+	}
+}
+
+// Reconstruct is handed metadata parsed from foreign files, so it must not turn a bad
+// XMP value into a whole image of NaN pixels — and, where the bad field has a sane
+// fallback, it must still apply the boost the gain map actually encodes rather than
+// silently collapsing to black or to no boost at all.
+func TestReconstructSurvivesNonFiniteMetadata(t *testing.T) {
+	const W, H = 4, 4
+	const sdrVal = 0.4
+	sdr := imaging.New(W, H)
+	for i := range W * H * 3 {
+		sdr.Pix[i] = sdrVal
+	}
+	gm := &GainMap{W: W, H: H, Channels: 1, Pix: make([]uint8, W*H), ScaleFactor: 1}
+	for i := range gm.Pix {
+		gm.Pix[i] = 128 // mid code: ~half of MaxLog2
+	}
+	nan := math.NaN()
+	cases := []struct {
+		name string
+		meta Metadata
+		// wantBoost: MaxLog2 survives sanitization, so byte 128 must still lift the pixel.
+		wantBoost bool
+	}{
+		{"MaxLog2 NaN", Metadata{MaxLog2: [3]float64{nan, nan, nan}, Gamma: [3]float64{1, 1, 1}}, false},
+		{"MinLog2 NaN", Metadata{MinLog2: [3]float64{nan, nan, nan}, MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{1, 1, 1}}, true},
+		{"Gamma 0", Metadata{MaxLog2: [3]float64{2, 2, 2}}, true},
+		{"Gamma NaN", Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{nan, nan, nan}}, true},
+		{"Gamma +Inf", Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{math.Inf(1), math.Inf(1), math.Inf(1)}}, true},
+		{"OffsetSDR NaN", Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{1, 1, 1}, OffsetSDR: [3]float64{nan, nan, nan}}, true},
+		{"OffsetHDR NaN", Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{1, 1, 1}, OffsetHDR: [3]float64{nan, nan, nan}}, true},
+	}
+	for _, tc := range cases {
+		name := tc.name
+		rec := Reconstruct(sdr, gm, tc.meta, 1.0)
+		for i, v := range rec.Pix {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("%s: reconstructed pixel %d = %v", name, i, v)
+			}
+		}
+		// byte 128 with MaxLog2 2 is ~1.004 stops: ~0.818 from an SDR of 0.4.
+		if tc.wantBoost && rec.Pix[0] < 0.5 {
+			t.Fatalf("%s: reconstructed %.4f from an SDR of %.2f; the bad field has a sane fallback, "+
+				"so the ~1-stop boost the gain map encodes must survive it (want > 0.5)", name, rec.Pix[0], sdrVal)
+		}
+	}
+	// A non-finite sample in the SDR image itself must be contained: the poisoned samples
+	// go to 0, every other sample keeps its boost. The metadata here is entirely finite,
+	// so only the per-sample guard can catch this.
+	good := Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{1, 1, 1},
+		OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}}
+	badSDR := sdr.Clone()
+	badSDR.Pix[5] = float32(nan)
+	badSDR.Pix[8] = float32(math.Inf(1))
+	bad := Reconstruct(badSDR, gm, good, 1.0)
+	for i, v := range bad.Pix {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("non-finite SDR sample: reconstructed sample %d = %v; a poisoned input sample "+
+				"must be folded to 0, not written through to the output", i, v)
+		}
+	}
+	for i, v := range bad.Pix {
+		if i == 5 || i == 8 {
+			continue
+		}
+		if v < 0.5 {
+			t.Fatalf("non-finite SDR sample: clean sample %d = %.4f; poisoning samples 5 and 8 must "+
+				"not cost the other samples their boost (want > 0.5)", i, v)
+		}
+	}
+
+	// a non-finite weight must not poison the output either
+	rec := Reconstruct(sdr, gm, Metadata{MaxLog2: [3]float64{2, 2, 2}, Gamma: [3]float64{1, 1, 1}}, nan)
+	for i, v := range rec.Pix {
+		if math.IsNaN(float64(v)) {
+			t.Fatalf("weight=NaN: reconstructed pixel %d = %v", i, v)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Downsampled round-trip alignment.
 // ---------------------------------------------------------------------------
 
