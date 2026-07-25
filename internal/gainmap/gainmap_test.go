@@ -447,3 +447,49 @@ func TestUpsampleMappingMatchesBinningExhaustively(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// MaxBoostStops semantics.
+// ---------------------------------------------------------------------------
+
+// MaxBoostStops caps the SDR->HDR *ratio*, not the absolute HDR value. This pins that,
+// because internal/hdrbuild's softShoulder reads the same number as an absolute ceiling
+// (2^maxStops) and the two only agree where SDR == 1.
+func TestMaxBoostStopsCapsTheRatioNotTheAbsoluteValue(t *testing.T) {
+	o := DefaultOptions()
+	o.MaxBoostStops = 3 // an absolute reading of this would be "HDR may reach 8.0"
+	sdr, hdr := imaging.New(4, 1), imaging.New(4, 1)
+	for p := range 4 {
+		for c := range 3 {
+			sdr.Pix[p*3+c] = 0.25
+			hdr.Pix[p*3+c] = 4.0 // 2^2: half the absolute ceiling, but 3.92 stops of ratio
+		}
+	}
+	required := math.Log2((4.0 + o.OffsetHDR) / (0.25 + o.OffsetSDR))
+	if required <= o.MaxBoostStops {
+		t.Fatalf("test scene is not above the cap: required %.4f stops", required)
+	}
+	gm, meta, err := Compute(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.MaxLog2[0] != o.MaxBoostStops {
+		t.Fatalf("MaxLog2=%.5f, want the cap %.1f", meta.MaxLog2[0], o.MaxBoostStops)
+	}
+	if gm.Pix[0] != 255 {
+		t.Fatalf("a sample above the cap must saturate; got byte %d", gm.Pix[0])
+	}
+	rec := Reconstruct(sdr, gm, meta, 1.0)
+	wantCapped := (0.25+o.OffsetSDR)*math.Exp2(o.MaxBoostStops) - o.OffsetHDR
+	if d := math.Abs(float64(rec.Pix[0]) - wantCapped); d > 1e-3 {
+		t.Fatalf("reconstructed %.5f, want the ratio-capped %.5f (an absolute cap would keep 4.0)",
+			rec.Pix[0], wantCapped)
+	}
+	// The shortfall is the whole point: measured 47.3% for this scene.
+	shortfall := 100 * (1 - float64(rec.Pix[0])/4.0)
+	if shortfall < 40 {
+		t.Fatalf("expected a large truncation shortfall, got %.1f%%", shortfall)
+	}
+	t.Logf("SDR 0.25, HDR 4.0 (2^2, under the 2^3 absolute ceiling): required %.4f stops of ratio, "+
+		"cap %.1f, reconstructed %.4f — %.1f%% short", required, o.MaxBoostStops, rec.Pix[0], shortfall)
+}

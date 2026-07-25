@@ -26,6 +26,12 @@
 // guarantees a fully finite [Metadata] for any input, and [Reconstruct] likewise
 // sanitizes the metadata handed to it so a gain map parsed from a third-party file
 // cannot produce NaN pixels.
+//
+// # MaxBoostStops is a ratio cap
+//
+// [Options.MaxBoostStops] bounds the SDR->HDR *ratio*, not the absolute HDR value; see
+// its field documentation for what that costs a producer that caps the absolute value
+// instead.
 package gainmap
 
 import (
@@ -49,12 +55,32 @@ var ErrDimMismatch = errors.New("gainmap: sdr and hdr dimensions differ")
 
 // Options controls gain-map computation.
 type Options struct {
-	MultiChannel  bool    // true: 3-channel (RGB) gain map; false: single-channel (luminance)
-	MaxBoostStops float64 // cap on max content boost, in stops (log2). 0 => derive from data
-	Gamma         float64 // map gamma (>0), default 1.0
-	OffsetSDR     float64 // default 1/64
-	OffsetHDR     float64 // default 1/64
-	ScaleFactor   int     // downsample factor per dimension (>=1), default 1
+	MultiChannel bool // true: 3-channel (RGB) gain map; false: single-channel (luminance)
+
+	// MaxBoostStops caps the encoded content boost, in stops (log2). The quantity it
+	// caps is the SDR->HDR *ratio* at each sample:
+	//
+	//	log2((HDR + OffsetHDR) / (SDR + OffsetSDR)) <= MaxBoostStops
+	//
+	// It is NOT a ceiling on the absolute HDR value. A sample whose SDR is 0.5 may still
+	// reach ~0.5*2^MaxBoostStops, and a sample whose SDR is 1.0 may reach ~2^MaxBoostStops
+	// — the same dial buys twice the light in the second case. The two readings coincide
+	// only where SDR == 1.
+	//
+	// A producer that instead caps its absolute output at 2^MaxBoostStops (which is what
+	// internal/hdrbuild's softShoulder does) therefore hands [Compute] samples this cap has
+	// to truncate wherever SDR < 1: their required ratio exceeds MaxBoostStops, the encoder
+	// clamps them to the ceiling, and the reconstructed highlight comes back dimmer than the
+	// HDR image asked for. To make the two agree, the producer must compress in the same
+	// ratio domain — cap the log2 boost applied to each sample, not the sample's value.
+	//
+	// 0 => derive the cap from the data, which never truncates.
+	MaxBoostStops float64
+
+	Gamma       float64 // map gamma (>0), default 1.0
+	OffsetSDR   float64 // default 1/64
+	OffsetHDR   float64 // default 1/64
+	ScaleFactor int     // downsample factor per dimension (>=1), default 1
 	// SmoothFrac low-pass filters the gain map by ~this fraction of the gain-map width. A gain map
 	// must be low-frequency (a smooth boost; the SDR carries the detail) or per-pixel gain
 	// discontinuities at edges produce halo/ringing artifacts when boosted. Default ~0.0025.
