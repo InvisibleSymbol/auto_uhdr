@@ -25,6 +25,104 @@ func tinyJPEG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
+// isXMPSeg must key off the namespace sitting immediately after the APP1 length field,
+// not off its presence anywhere in the segment: an Exif APP1 can embed a whole XMP packet
+// in TIFF tag 0x02BC, and classifying that as XMP drops the camera's Exif with it.
+func TestIsXMPSegMatchesOnlyTheXMPAPP1(t *testing.T) {
+	if isXMPSeg(exifAPP1(true), 0xE1) {
+		t.Error("Exif APP1 carrying an embedded XMP packet classified as an XMP segment")
+	}
+	if !isXMPSeg(app1XMP("<x/>"), 0xE1) {
+		t.Error("a real XMP APP1 was not recognised")
+	}
+	if isXMPSeg(app1XMP("<x/>"), 0xE2) {
+		t.Error("XMP payload under a non-APP1 marker was recognised")
+	}
+	if isXMPSeg([]byte{0xFF, 0xE1, 0x00, 0x02}, 0xE1) {
+		t.Error("empty APP1 recognised as XMP (short-segment bounds check)")
+	}
+}
+
+// End to end: the Exif block of a base whose Exif embeds XMP must survive Encode.
+func TestEncodeKeepsExifThatEmbedsXMP(t *testing.T) {
+	base := realisticBase(t, 32, 24, true)
+	gm, meta := sampleGainMap(8, 6)
+	out, err := Encode(base, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countMarkers(t, out, 0xE1, "Exif\x00\x00"); n != 1 {
+		t.Errorf("Exif APP1 count = %d, want 1 (the camera's Exif was dropped)", n)
+	}
+	if !bytes.Contains(out, []byte("SONY ILCE-7M4")) {
+		t.Error("Exif Make tag missing from the encoded primary")
+	}
+	if n := countMarkers(t, out, 0xE1, xmpHeader); n != 1 {
+		t.Errorf("XMP APP1 count = %d, want exactly 1 (ours)", n)
+	}
+}
+
+// The primary image ends at its own EOI. Bytes that follow it in the input — an already
+// appended gain map, an appended thumbnail, an editor's scratch data — are not part of the
+// image being encoded and must not be copied into the declared primary.
+func TestEncodeTruncatesTrailingDataAtEOI(t *testing.T) {
+	trailer := []byte("TRAILING-JUNK-NOT-PART-OF-THE-IMAGE")
+	base, decoy, _ := multiScanJPEG(trailer)
+	gm, meta := sampleGainMap(8, 6)
+	out, err := Encode(base, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gmStart, _, err := locateGainMap(out)
+	if err != nil {
+		t.Fatalf("locateGainMap on the encoded file: %v", err)
+	}
+	primary := out[:gmStart]
+	if len(primary) < 2 || primary[len(primary)-2] != 0xFF || primary[len(primary)-1] != 0xD9 {
+		t.Errorf("primary does not end at an EOI (last two bytes %X)", primary[len(primary)-2:])
+	}
+	if bytes.Contains(primary, trailer) {
+		t.Errorf("trailing data after the base's EOI was folded into the primary image")
+	}
+	// The decoy FF D9 lives inside a COM segment between two scans; a scanner that walks
+	// segment lengths keeps it, a naive search for FF D9 would have truncated there.
+	if !bytes.Contains(primary, decoy) {
+		t.Error("primary was truncated at the decoy FF D9 inside a COM segment")
+	}
+}
+
+// Re-encoding an already-Ultra-HDR file must drop the old XMP/MPF *and* the gain map that
+// was appended after the base's EOI, instead of declaring it part of the new primary.
+func TestReEncodeDropsThePreviousGainMap(t *testing.T) {
+	once := sampleUltraHDR(t)
+	oldStart, oldSize, err := locateGainMap(once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGM := bytes.Clone(once[oldStart : oldStart+oldSize])
+
+	gm, meta := sampleGainMap(8, 8)
+	twice, err := Encode(once, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newStart, newSize, err := locateGainMap(twice)
+	if err != nil {
+		t.Fatalf("locateGainMap on the re-encoded file: %v", err)
+	}
+	primary := twice[:newStart]
+	if primary[len(primary)-2] != 0xFF || primary[len(primary)-1] != 0xD9 {
+		t.Errorf("re-encoded primary does not end at an EOI (last two bytes %X)", primary[len(primary)-2:])
+	}
+	if bytes.Contains(primary, oldGM) {
+		t.Errorf("the previous gain map (%d bytes) is still inside the declared primary (%d bytes)",
+			len(oldGM), len(primary))
+	}
+	if newStart+newSize != len(twice) {
+		t.Errorf("MPF image-2 %d+%d != file length %d", newStart, newSize, len(twice))
+	}
+}
+
 func TestEncodeStructure(t *testing.T) {
 	base := tinyJPEG(t, 64, 48)
 	gm := &gainmap.GainMap{W: 16, H: 12, Channels: 1, Pix: make([]uint8, 16*12)}

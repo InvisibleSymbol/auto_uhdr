@@ -123,8 +123,12 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 			i++
 			continue
 		}
-		if marker == 0xD9 { // EOI
-			break
+		if marker == 0xD9 { // EOI: the image ends here, whatever follows it in base
+			if !inserted {
+				doInsert()
+			}
+			out = append(out, 0xFF, 0xD9)
+			return out, abs, nil
 		}
 		// Standalone markers carry no length payload (TEM, RST0..RST7).
 		if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
@@ -139,8 +143,8 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 		if !isAPPn && !inserted {
 			doInsert() // first non-APPn (DQT/DHT/SOF/SOS) => insert before it
 		}
-		if marker == 0xDA { // SOS: copy everything from here verbatim
-			out = append(out, base[i:]...)
+		if marker == 0xDA { // SOS: copy the scan verbatim, up to the image's own EOI
+			out = append(out, base[i:primaryEnd(base, i)]...)
 			return out, abs, nil
 		}
 		if i+4 > len(base) {
@@ -152,9 +156,8 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 			return nil, nil, fmt.Errorf("invalid segment length %d at %d", segLength, i)
 		}
 		seg := base[i:end]
-		if isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker)) {
-			// drop existing XMP/MPF
-		} else {
+		drop := isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker))
+		if !drop {
 			out = append(out, seg...)
 		}
 		i = end
@@ -166,8 +169,49 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 	return out, abs, nil
 }
 
+// primaryEnd returns the offset just past the base image's own EOI, scanning forward from
+// the SOS marker at sos. Entropy-coded data is walked by the JPEG rules — FF 00 is a
+// stuffed data byte, FF D0..D7 are restart markers, a run of FF is fill — and any other
+// marker introduces a length-prefixed segment, which is how a progressive file's second
+// scan (and any DHT/DRI/COM between scans) is skipped without mistaking payload bytes for
+// an EOI. If the image carries no EOI, the end of the input is returned.
+func primaryEnd(base []byte, sos int) int {
+	i := sos
+	for i+1 < len(base) {
+		if base[i] != 0xFF {
+			i++
+			continue
+		}
+		switch m := base[i+1]; {
+		case m == 0x00: // stuffed data byte
+			i += 2
+		case m == 0xFF: // fill byte; the marker may be the next one along
+			i++
+		case m == 0xD9: // EOI
+			return i + 2
+		case m == 0x01, m >= 0xD0 && m <= 0xD7: // TEM, RSTn: no payload
+			i += 2
+		default: // a length-prefixed segment (SOS, DHT, DRI, COM, ...)
+			if i+4 > len(base) {
+				return len(base)
+			}
+			n := int(base[i+2])<<8 | int(base[i+3])
+			if n < 2 || i+2+n > len(base) {
+				return len(base)
+			}
+			i += 2 + n
+		}
+	}
+	return len(base)
+}
+
+// isXMPSeg reports whether seg is an XMP APP1 segment. The namespace must sit immediately
+// after the 2-byte length field, where the XMP spec puts it — searching the whole segment
+// would also match an Exif APP1 that embeds an XMP packet in TIFF tag 0x02BC, and dropping
+// that segment would take the camera's Exif with it.
 func isXMPSeg(seg []byte, marker byte) bool {
-	return marker == 0xE1 && bytes.Contains(seg, []byte("http://ns.adobe.com/xap/1.0/"))
+	const ns = "http://ns.adobe.com/xap/1.0/"
+	return marker == 0xE1 && len(seg) >= 4+len(ns) && string(seg[4:4+len(ns)]) == ns
 }
 func isMPFSeg(seg []byte, marker byte) bool {
 	return marker == 0xE2 && len(seg) >= 8 && bytes.Equal(seg[4:8], []byte("MPF\x00"))
