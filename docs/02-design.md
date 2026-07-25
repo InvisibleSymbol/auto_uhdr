@@ -5,6 +5,28 @@ boundaries, the pipeline data-flow, the HDR-derivation strategy, the CLI contrac
 batch script, the build/distribution story, and the verification plan. Concrete enough to implement
 against in Phase 3.*
 
+> **Historical document — superseded by the README.** This records the design as specified *before*
+> implementation, and is kept for the reasoning behind the decisions, not as a reference for how the
+> tool behaves. Implementation diverged in several places, most visibly:
+>
+> - **The CLI in §7 never shipped as written.** The tool has subcommands (`convert`, `batch`,
+>   `verify`, `inspect`, `extract-gainmap`, `version`) instead of one flat command, uses the stdlib
+>   `flag` package rather than `pflag`, and `batch` is built in rather than script-only. Flags were
+>   renamed (`--lens-correction` → `--lens`, `--multi-channel` → `--gainmap rgb|single`) and several
+>   were never implemented at all (`--shadow-recovery`, `--highlight-blend`, `--highlights`, `--wb`,
+>   `--primaries`, `--exiftool-fallback`, `--dump-intermediate`, `-q/--quiet`).
+> - **The default HDR mode is `raw`**, a RAW-luminance-driven, JPEG-gated boost that postdates this
+>   document. The `highlight` mode of §5.1 still exists as `--hdr-mode highlight`.
+> - **The gain map and JPEG_R container are pure Go**, not libultrahdr via cgo as in §4.2 and §5.3 —
+>   see `04-encoder-decision.md`. `--gainmap-scale` defaults to 1, not 4.
+> - **The package layout of §3 was flattened**: there is no `internal/pipeline`, `internal/sdrjpeg`
+>   or `internal/verify`; the pipeline is a `Converter` over four swappable stage interfaces in the
+>   root package (see `06-refactor-architecture.md`).
+>
+> **The README is authoritative for the flags, defaults and behaviour that actually shipped.**
+> `05-final-pipeline.md` records where the HDR curve landed; `06-refactor-architecture.md` records
+> the final structure.
+
 Working name for the tool/binary: **`arw2uhdr`** (Go module `github.com/invis/arw2uhdr`).
 Rename freely — it's referenced in one place (`go.mod`) plus the CLI usage string.
 
@@ -244,6 +266,9 @@ real pair.
 ---
 
 ## 7. CLI contract
+
+*As specified in Phase 2; superseded — see the banner at the top of this file, and the README's flag
+table for what shipped.*
 
 ```
 arw2uhdr [flags] <input.arw> [input.jpg]
