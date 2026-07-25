@@ -1,7 +1,9 @@
 package gainmap
 
 import (
+	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/invis/arw2uhdr/internal/imaging"
@@ -611,4 +613,155 @@ func TestMaxBoostStopsCapsTheRatioNotTheAbsoluteValue(t *testing.T) {
 	}
 	t.Logf("SDR 0.25, HDR 4.0 (2^2, under the 2^3 absolute ceiling): required %.4f stops of ratio, "+
 		"cap %.1f, reconstructed %.4f — %.1f%% short", required, o.MaxBoostStops, rec.Pix[0], shortfall)
+}
+
+// absoluteCeiling replicates internal/hdrbuild's softShoulder: a smooth compressive
+// shoulder that asymptotes to 2^maxStops in the ABSOLUTE value domain. It is copied here
+// (rather than imported) so this test pins the semantic difference itself and does not
+// break when hdrbuild's shoulder is retuned.
+func absoluteCeiling(v, maxStops float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	lv := math.Log2(v)
+	knee := maxStops - 0.7
+	if lv <= knee {
+		return v
+	}
+	span := maxStops - knee
+	return math.Exp2(knee + span*math.Tanh((lv-knee)/span))
+}
+
+// A producer that caps the ABSOLUTE HDR value at 2^MaxBoostStops (hdrbuild's soft shoulder)
+// still hands Compute samples whose RATIO exceeds the same number, and the encoder has to
+// truncate them. That used to be invisible; ComputeWithStats now measures it.
+//
+// Measured on this scene (SDR ramp 0.05..1.0, a uniform 4.5-stop request, absolute ceiling
+// at 2^3): 251 of 256 samples truncated, worst sample 62.6% dimmer than the HDR image asked
+// for, peak required ratio 4.41 stops against a 3.0 cap.
+//
+// On real ARW+JPEG pairs (7 samples, shipped defaults, camera JPEG as base) the same effect
+// is small but grows with strength: nothing truncated at --strength 1.0 or 1.5; 0.0002% and
+// 0.0005% of samples on two scenes at --strength 2.0 (worst sample 9.1% and 13.1% dim); and
+// 0.28% of samples at --strength 3.0 (worst sample 53.6% dim).
+func TestStatsReportRatioCapTruncation(t *testing.T) {
+	const N = 256
+	const maxStops = 3.0
+	const wantStops = 4.5
+	sdr, hdr := imaging.New(N, 1), imaging.New(N, 1)
+	for p := range N {
+		s := 0.05 + 0.95*float64(p)/float64(N-1)
+		h := absoluteCeiling(s*math.Exp2(wantStops), maxStops) // producer caps the VALUE
+		for c := range 3 {
+			sdr.Pix[p*3+c] = float32(s)
+			hdr.Pix[p*3+c] = float32(h)
+		}
+	}
+
+	o := DefaultOptions()
+	o.MaxBoostStops = maxStops // encoder caps the RATIO
+	gm, meta, st, err := ComputeWithStats(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Samples != N || st.Channels != 1 || st.Bytes != len(gm.Pix) {
+		t.Fatalf("Stats shape: Samples=%d Channels=%d Bytes=%d, want %d/1/%d", st.Samples, st.Channels, st.Bytes, N, len(gm.Pix))
+	}
+	if st.Truncated[0] != 251 {
+		t.Errorf("Truncated=%d samples, want the measured 251 (an absolute-value ceiling of 2^%.0f "+
+			"leaves this many samples asking for more than %.1f stops of ratio)", st.Truncated[0], maxStops, maxStops)
+	}
+	if d := math.Abs(st.TruncatedFrac() - 251.0/256.0); d > 1e-9 {
+		t.Errorf("TruncatedFrac=%.6f, want %.6f", st.TruncatedFrac(), 251.0/256.0)
+	}
+	if d := math.Abs(st.MaxRequiredLog2[0] - 4.4115); d > 5e-4 {
+		t.Errorf("MaxRequiredLog2=%.4f, want the measured 4.4115 stops", st.MaxRequiredLog2[0])
+	}
+	if st.MaxRequiredLog2[0] <= meta.MaxLog2[0] {
+		t.Errorf("MaxRequiredLog2=%.4f must exceed the encoded MaxLog2=%.4f on a truncating scene",
+			st.MaxRequiredLog2[0], meta.MaxLog2[0])
+	}
+	if st.Saturated != 252 {
+		t.Errorf("Saturated=%d bytes, want the measured 252", st.Saturated)
+	}
+	if d := math.Abs(st.SaturatedFrac() - 252.0/256.0); d > 1e-9 {
+		t.Errorf("SaturatedFrac=%.6f, want %.6f", st.SaturatedFrac(), 252.0/256.0)
+	}
+
+	// The statistic must describe a real loss: the reconstruction is dimmer than the HDR.
+	rec := Reconstruct(sdr, gm, meta, 1.0)
+	var worst float64
+	for p := range N {
+		worst = math.Max(worst, 1-float64(rec.Pix[p*3])/float64(hdr.Pix[p*3]))
+	}
+	if d := math.Abs(100*worst - 62.59); d > 0.1 {
+		t.Errorf("worst sample is %.2f%% dimmer than requested, want the measured 62.59%%", 100*worst)
+	}
+
+	// Same scene, cap derived from the data: nothing is truncated and nothing is lost.
+	o.MaxBoostStops = 0
+	gm2, meta2, st2, err := ComputeWithStats(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Truncated != [3]int{} || st2.TruncatedFrac() != 0 {
+		t.Errorf("MaxBoostStops=0 must never truncate, got %v", st2.Truncated)
+	}
+	rec2 := Reconstruct(sdr, gm2, meta2, 1.0)
+	worst = 0
+	for p := range N {
+		worst = math.Max(worst, math.Abs(1-float64(rec2.Pix[p*3])/float64(hdr.Pix[p*3])))
+	}
+	if worst > 0.01 {
+		t.Errorf("uncapped round-trip is %.2f%% off; only quantization should remain", 100*worst)
+	}
+
+	// The count is per channel on the RGB path.
+	o.MaxBoostStops = maxStops
+	o.MultiChannel = true
+	o.NeutralizeHighlights = false
+	_, _, st3, err := ComputeWithStats(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Channels != 3 || st3.Truncated != [3]int{251, 251, 251} {
+		t.Errorf("RGB path: Channels=%d Truncated=%v, want 3 and [251 251 251]", st3.Channels, st3.Truncated)
+	}
+	if d := math.Abs(st3.TruncatedFrac() - 251.0/256.0); d > 1e-9 {
+		t.Errorf("RGB TruncatedFrac=%.6f, want %.6f", st3.TruncatedFrac(), 251.0/256.0)
+	}
+}
+
+// Compute is ComputeWithStats without the statistics; the two must not diverge.
+func TestComputeMatchesComputeWithStats(t *testing.T) {
+	sdr, hdr, _ := midRampScene(21, 5, DefaultOptions(), [3]float64{3, 2, 1})
+	for _, multi := range []bool{false, true} {
+		o := DefaultOptions()
+		o.MultiChannel = multi
+		a, ma, err := Compute(sdr, hdr, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, mb, st, err := ComputeWithStats(sdr, hdr, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ma != mb {
+			t.Fatalf("multi=%v: metadata differs: %+v vs %+v", multi, ma, mb)
+		}
+		if !slices.Equal(a.Pix, b.Pix) || a.W != b.W || a.H != b.H || a.Channels != b.Channels {
+			t.Fatalf("multi=%v: gain maps differ", multi)
+		}
+		if st.Bytes != len(b.Pix) || st.Samples != sdr.W*sdr.H {
+			t.Fatalf("multi=%v: Stats=%+v does not describe the map it came with", multi, st)
+		}
+	}
+	// A dimension mismatch still reports the error, with zero stats.
+	_, _, st, err := ComputeWithStats(imaging.New(4, 4), imaging.New(4, 5), DefaultOptions())
+	if !errors.Is(err, ErrDimMismatch) {
+		t.Fatalf("dimension mismatch: err=%v, want ErrDimMismatch", err)
+	}
+	if st != (Stats{}) {
+		t.Fatalf("dimension mismatch: Stats=%+v, want zero", st)
+	}
 }

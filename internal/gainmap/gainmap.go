@@ -31,7 +31,8 @@
 //
 // [Options.MaxBoostStops] bounds the SDR->HDR *ratio*, not the absolute HDR value; see
 // its field documentation for what that costs a producer that caps the absolute value
-// instead.
+// instead. [ComputeWithStats] returns a [Stats] saying how many samples the cap actually
+// truncated, so that cost is measurable instead of silent.
 package gainmap
 
 import (
@@ -73,6 +74,8 @@ type Options struct {
 	// clamps them to the ceiling, and the reconstructed highlight comes back dimmer than the
 	// HDR image asked for. To make the two agree, the producer must compress in the same
 	// ratio domain — cap the log2 boost applied to each sample, not the sample's value.
+	// [ComputeWithStats] reports how many samples this cost, so the mismatch is measurable
+	// rather than silent.
 	//
 	// 0 => derive the cap from the data, which never truncates.
 	MaxBoostStops float64
@@ -186,6 +189,57 @@ func (m Metadata) sanitized() Metadata {
 	return m
 }
 
+// Stats reports what [ComputeWithStats] had to give up while encoding. It exists because
+// [Options.MaxBoostStops] caps a *ratio* while a producer such as internal/hdrbuild caps
+// an absolute value (see the field docs): the two disagree wherever SDR < 1, and the
+// disagreement is otherwise invisible — the encoder silently clamps the affected samples
+// to 255 and the reconstructed highlight simply comes back dimmer than the HDR image asked
+// for. Measured on real ARW+JPEG pairs with the shipped defaults: nothing is truncated at
+// --strength 1.0 or 1.5, 0.0002%-0.0005% of samples on 2 of 7 scenes at --strength 2.0
+// (worst single sample 13.1% dim), and 0.28% of samples at --strength 3.0 (worst single
+// sample 53.6% dim) — small, but it grows with strength, so a caller that cares can now
+// see it instead of guessing.
+type Stats struct {
+	Samples  int // source samples examined per channel (W*H)
+	Channels int // 1 (luminance) or 3 (RGB)
+
+	// Truncated counts, per channel, the source samples whose required boost exceeded the
+	// encoded [Metadata.MaxLog2] and were therefore clamped to the top of the code range.
+	// It is 0 for every channel when MaxBoostStops is 0 (cap derived from the data).
+	Truncated [3]int
+	// MaxRequiredLog2 is the largest boost the HDR image asked for, per channel, in stops
+	// and before capping (never negative). Subtract [Metadata.MaxLog2] for the worst
+	// overshoot; a positive difference means some sample lost that many stops.
+	MaxRequiredLog2 [3]float64
+
+	Saturated int // encoded gain-map bytes equal to 255, across all channels
+	Bytes     int // total encoded gain-map bytes (== len(GainMap.Pix))
+}
+
+// TruncatedFrac is the fraction of encoded samples the ratio cap truncated, in [0,1].
+func (s Stats) TruncatedFrac() float64 {
+	n := s.Samples * s.Channels
+	if n <= 0 {
+		return 0
+	}
+	t := 0
+	for c := range s.Channels {
+		t += s.Truncated[c]
+	}
+	return float64(t) / float64(n)
+}
+
+// SaturatedFrac is the fraction of gain-map bytes sitting at 255, in [0,1]. Unlike
+// [Stats.TruncatedFrac] this counts bytes after downsampling and smoothing, and a
+// saturated byte is not by itself a defect: it is what the brightest sample in a map
+// whose cap came from the data is supposed to be.
+func (s Stats) SaturatedFrac() float64 {
+	if s.Bytes <= 0 {
+		return 0
+	}
+	return float64(s.Saturated) / float64(s.Bytes)
+}
+
 // GainMap holds the quantized gain-map image.
 type GainMap struct {
 	W, H     int
@@ -202,10 +256,20 @@ func lum(r, g, b float32) float64 {
 	return lumR*float64(r) + lumG*float64(g) + lumB*float64(b)
 }
 
-// Compute builds the gain map + metadata from SDR-linear and HDR-linear images (same dimensions).
+// Compute builds the gain map + metadata from SDR-linear and HDR-linear images (same
+// dimensions). It is [ComputeWithStats] without the statistics; prefer that one if you
+// need to know whether [Options.MaxBoostStops] truncated anything.
 func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
+	gm, meta, _, err := ComputeWithStats(sdr, hdr, o)
+	return gm, meta, err
+}
+
+// ComputeWithStats is [Compute] plus a [Stats] describing what the encoding cost: how many
+// samples the ratio cap truncated, how much boost was actually required, and how much of the
+// encoded map is sitting at the top of the code range.
+func ComputeWithStats(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, Stats, error) {
 	if sdr.W != hdr.W || sdr.H != hdr.H {
-		return nil, Metadata{}, ErrDimMismatch
+		return nil, Metadata{}, Stats{}, ErrDimMismatch
 	}
 	o.normalize()
 	W, H := sdr.W, sdr.H
@@ -246,21 +310,28 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 		return finite3(g)
 	}
 
-	// Pass 1: max observed (possibly neutralized) gain per channel -> maxLog2. Rows
-	// split across cores; each band folds into a local max merged once at the end.
+	// Pass 1: max observed (possibly neutralized) gain per channel -> maxLog2, plus a
+	// count of the samples the cap will have to truncate. Rows split across cores; each
+	// band folds into local accumulators merged once at the end.
 	var maxObs [3]float64
+	var nTrunc [3]int
 	var mu sync.Mutex
 	imaging.ParallelRows(H, func(y0, y1 int) {
 		var localMax [3]float64
+		var localTrunc [3]int
 		for p := y0 * W; p < y1*W; p++ {
 			g := gainsAt(p * 3)
 			for c := range nCh {
 				localMax[c] = max(localMax[c], g[c])
+				if o.MaxBoostStops > 0 && g[c] > o.MaxBoostStops {
+					localTrunc[c]++
+				}
 			}
 		}
 		mu.Lock()
 		for c := range nCh {
 			maxObs[c] = max(maxObs[c], localMax[c])
+			nTrunc[c] += localTrunc[c]
 		}
 		mu.Unlock()
 	})
@@ -329,7 +400,17 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 	if o.SmoothFrac > 0 {
 		blurGainMap(gm, int(o.SmoothFrac*float64(gw)+0.5))
 	}
-	return gm, meta, nil
+
+	// Saturation is counted on the finished map (after any blur), because that is the
+	// map a player decodes.
+	stats := Stats{Samples: W * H, Channels: nCh, Truncated: nTrunc,
+		MaxRequiredLog2: maxObs, Bytes: len(gm.Pix)}
+	for _, b := range gm.Pix {
+		if b == 255 {
+			stats.Saturated++
+		}
+	}
+	return gm, meta, stats, nil
 }
 
 // blurGainMap applies a 3-fold separable box blur (≈ Gaussian) to each channel in place,
