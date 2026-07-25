@@ -37,7 +37,8 @@ Requires Go ≥ 1.24 and LibRaw headers (`apt install libraw-dev` / `brew instal
 make            # builds bin/arw2uhdr
 make tools      # builds the dev/debug tools under tools/
 make test       # unit tests (sample-based tests skip if samples are absent)
-make check      # gofmt + vet + test
+make lint       # golangci-lint run ./... (config in .golangci.yml; needs golangci-lint v2)
+make check      # gofmt + vet + lint + test
 ```
 
 ## Usage
@@ -168,5 +169,5 @@ docs/                research notes and design
 
 ## CI
 
-`ci/github-actions-ci.yml` runs gofmt / vet / `test -race` / build with LibRaw installed. Move it to
-`.github/workflows/ci.yml` to activate.
+`ci/github-actions-ci.yml` runs gofmt / vet / golangci-lint / `test -race` / build with LibRaw
+installed. Move it to `.github/workflows/ci.yml` to activate.

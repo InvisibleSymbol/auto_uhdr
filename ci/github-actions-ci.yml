@@ -30,6 +30,12 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # .golangci.yml is a v2 config, so the action must be v7 or newer.
+      - name: Lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.5.0
+
       - name: Test
         run: go test -race ./...
 
