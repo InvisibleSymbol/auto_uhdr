@@ -3,6 +3,7 @@ package cli
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -53,6 +54,52 @@ type convertFlags struct {
 	rawLift     float64
 
 	verbose bool
+
+	// fs is the set the flags were registered on, kept so options() can ask flag.Visit which
+	// flags the user actually typed. Comparing a value against its default cannot answer that:
+	// `--chroma 0.3` is explicit and identical to the default.
+	fs *flag.FlagSet
+}
+
+// warnOut receives "this flag cannot take effect" notices. A variable so tests can capture them.
+var warnOut io.Writer = os.Stderr
+
+// explicit reports the flags the user actually set on the command line.
+func (c *convertFlags) explicit() map[string]bool {
+	set := map[string]bool{}
+	if c.fs == nil {
+		return set
+	}
+	c.fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	return set
+}
+
+// warnNoOpFlags prints a warning for each flag the user explicitly set that the resolved
+// Options cannot act on. These combinations used to be accepted in total silence, so the flag
+// looked applied and the output looked like what was asked for.
+func (c *convertFlags) warnNoOpFlags(o arw2uhdr.Options) {
+	set := c.explicit()
+	warn := func(name, because string) {
+		if set[name] {
+			fmt.Fprintf(warnOut, "arw2uhdr: warning: --%s has no effect %s\n", name, because)
+		}
+	}
+	if o.Lens == arw2uhdr.LensOff {
+		// embeddedLensCorrector is constructed with enabled: o.Lens != LensOff and returns the
+		// image untouched, so warpConfig().ApplyVignetting is never consulted.
+		warn("vignetting", "with --lens off (the corrector is skipped entirely)")
+	}
+	if o.GainMap == arw2uhdr.GainMapLuminance {
+		// gainmap.Compute only takes the NeutralizeHighlights branch when MultiChannel is set.
+		warn("neutralize", "with --gainmap single (neutralization is an RGB-gain-map step)")
+	}
+	if o.Mode != arw2uhdr.HDRRaw {
+		// ChromaStrength, ChromaTrack, BoostCurve and SynthLift are read only inside
+		// hdrbuild's ModeRawBoost branch.
+		for _, name := range []string{"chroma", "chroma-track", "boost-curve", "raw-lift"} {
+			warn(name, "outside --hdr-mode raw")
+		}
+	}
 }
 
 // RegisterConvertFlags adds the shared convert/batch conversion knobs to fs and returns a resolver
@@ -65,6 +112,7 @@ func RegisterConvertFlags(fs *flag.FlagSet) func() (arw2uhdr.Options, error) {
 }
 
 func (c *convertFlags) register(fs *flag.FlagSet) {
+	c.fs = fs
 	d := arw2uhdr.DefaultOptions()
 	fs.StringVar(&c.hdrMode, "hdr-mode", "raw", "raw | highlight | develop")
 	fs.Float64Var(&c.strength, "strength", d.Strength,
@@ -225,5 +273,6 @@ func (c *convertFlags) options() (arw2uhdr.Options, error) {
 	if c.verbose {
 		o.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
+	c.warnNoOpFlags(o)
 	return o, nil
 }

@@ -105,3 +105,74 @@ func TestBatchJobsRange(t *testing.T) {
 		}
 	}
 }
+
+// captureWarnings redirects the no-op-flag warning stream for the duration of a test.
+func captureWarnings(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	prev := warnOut
+	warnOut = &buf
+	t.Cleanup(func() { warnOut = prev })
+	return &buf
+}
+
+// TestNoOpFlagWarnings pins the fix for flags that were silently inert in some combinations:
+// --vignetting with --lens off, --neutralize with --gainmap single, and the raw-mode-only knobs
+// outside raw mode. None of them used to say anything.
+func TestNoOpFlagWarnings(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"vignetting with lens off", []string{"-vignetting", "-lens", "off"}, "--vignetting has no effect with --lens off"},
+		{"neutralize with single gain map", []string{"-neutralize", "-gainmap", "single"}, "--neutralize has no effect with --gainmap single"},
+		{"chroma outside raw", []string{"-chroma", "0.9", "-hdr-mode", "highlight"}, "--chroma has no effect outside --hdr-mode raw"},
+		{"chroma-track outside raw", []string{"-chroma-track", "-hdr-mode", "develop"}, "--chroma-track has no effect outside --hdr-mode raw"},
+		{"boost-curve outside raw", []string{"-boost-curve", "2", "-hdr-mode", "highlight"}, "--boost-curve has no effect outside --hdr-mode raw"},
+		{"raw-lift outside raw", []string{"-raw-lift", "1", "-hdr-mode", "highlight"}, "--raw-lift has no effect outside --hdr-mode raw"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := captureWarnings(t)
+			if _, err := parseOpts(t, tc.args...); err != nil {
+				t.Fatalf("%v: %v", tc.args, err)
+			}
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Errorf("%v produced warnings %q, want one containing %q", tc.args, buf.String(), tc.want)
+			}
+		})
+	}
+}
+
+// TestNoOpFlagWarningsOnlyWhenExplicit is the other half: a flag left at its default must not
+// warn, and a flag set to a value that happens to equal its default must. That is exactly why
+// the detection uses flag.Visit rather than comparing against DefaultOptions.
+func TestNoOpFlagWarningsOnlyWhenExplicit(t *testing.T) {
+	// --chroma untouched, mode highlight: nothing to warn about.
+	buf := captureWarnings(t)
+	if _, err := parseOpts(t, "-hdr-mode", "highlight"); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "" {
+		t.Errorf("unset flags warned: %q", buf.String())
+	}
+
+	// --chroma explicitly set to the default value 0.3: still a no-op, so still a warning.
+	buf2 := captureWarnings(t)
+	if _, err := parseOpts(t, "-hdr-mode", "highlight", "-chroma", "0.3"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf2.String(), "--chroma has no effect") {
+		t.Errorf("--chroma set to its default value should still warn; got %q", buf2.String())
+	}
+
+	// The effective combinations stay quiet.
+	buf3 := captureWarnings(t)
+	if _, err := parseOpts(t, "-vignetting", "-neutralize", "-chroma", "0.5", "-raw-lift", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if buf3.String() != "" {
+		t.Errorf("flags that do take effect warned: %q", buf3.String())
+	}
+}
