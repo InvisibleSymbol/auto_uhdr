@@ -57,6 +57,9 @@ func factorSpline(knots []int16, scale float64) *cubicSpline {
 // camera JPEG. The output has the same dimensions as src. Radius is normalized to
 // the half-diagonal.
 func Warp(src *imaging.Image, cp *CorrParams, cfg WarpConfig) *imaging.Image {
+	if cp == nil {
+		cp = &CorrParams{}
+	}
 	W, H := src.W, src.H
 	cx := float64(W-1) / 2.0
 	cy := float64(H-1) / 2.0
@@ -66,18 +69,24 @@ func Warp(src *imaging.Image, cp *CorrParams, cfg WarpConfig) *imaging.Image {
 		cs = 1.0
 	}
 
+	// factorSpline returns nil for an empty knot slice, so the flags below are derived
+	// from the splines themselves rather than from the Has* bits: a profile that sets
+	// HasCA or HasVignetting but carries no knots must not enter a correction path with
+	// a nil spline. (It used to, and the resulting nil deref happened inside a
+	// ParallelBands goroutine where the caller could not recover from it.)
 	dsp := factorSpline(cp.Distortion, distScale)
 	var rsp, bsp *cubicSpline
-	useCA := cfg.ApplyCA && cp.HasCA && len(cp.CARed) == len(cp.CABlue)
-	if useCA {
+	if cfg.ApplyCA && cp.HasCA && len(cp.CARed) == len(cp.CABlue) {
 		rsp = factorSpline(cp.CARed, caScale)
 		bsp = factorSpline(cp.CABlue, caScale)
 	}
+	useCA := rsp != nil && bsp != nil
+
 	var vsp *cubicSpline
-	useVign := cfg.ApplyVignetting && cp.HasVignetting
-	if useVign {
+	if cfg.ApplyVignetting && cp.HasVignetting {
 		vsp = factorSpline(cp.Vignetting, vignScale)
 	}
+	useVign := vsp != nil
 
 	dst := imaging.New(W, H)
 	imaging.ParallelRows(H, func(yy0, yy1 int) {

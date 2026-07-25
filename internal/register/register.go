@@ -24,15 +24,15 @@ type Affine struct {
 // Identity returns a no-op transform.
 func Identity() Affine { return Affine{Sx: 1, Sy: 1} }
 
-// Apply resamples mov into a W×H reference-frame image using the affine.
-func (a Affine) Apply(mov *imaging.Image, W, H int) *imaging.Image {
-	out := imaging.New(W, H)
-	oxf := a.OxFrac * float64(W)
-	oyf := a.OyFrac * float64(H)
-	imaging.ParallelRows(H, func(y0, y1 int) {
+// Apply resamples mov into a w×h reference-frame image using the affine.
+func (a Affine) Apply(mov *imaging.Image, w, h int) *imaging.Image {
+	out := imaging.New(w, h)
+	oxf := a.OxFrac * float64(w)
+	oyf := a.OyFrac * float64(h)
+	imaging.ParallelRows(h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			sy := a.Sy*float64(y) + oyf
-			for x := range W {
+			for x := range w {
 				sx := a.Sx*float64(x) + oxf
 				r, g, b := mov.SampleBilinear(sx, sy)
 				out.Set(x, y, r, g, b)
@@ -50,23 +50,36 @@ type Options struct {
 	GridX, GridY int // grid of patches (default 20x13)
 }
 
+// def fills in defaults. A field below 1 is either unset (0) or nonsensical
+// (negative), and both fall back to the default; a value of exactly 1 is a
+// legitimate request and is honoured (see gridPos for the 1xN grid).
 func def(o Options) Options {
-	if o.WorkWidth == 0 {
+	if o.WorkWidth < 1 {
 		o.WorkWidth = 1400
 	}
-	if o.Patch == 0 {
+	if o.Patch < 1 {
 		o.Patch = 40
 	}
-	if o.SearchRad == 0 {
+	if o.SearchRad < 1 {
 		o.SearchRad = 8
 	}
-	if o.GridX == 0 {
+	if o.GridX < 1 {
 		o.GridX = 20
 	}
-	if o.GridY == 0 {
+	if o.GridY < 1 {
 		o.GridY = 13
 	}
 	return o
+}
+
+// gridPos returns the coordinate of grid index i out of n, spreading the n indices
+// evenly over [lo, lo+span]. A single-row or single-column grid (n == 1) samples the
+// centre of the span; dividing by n-1 there would be an integer divide-by-zero.
+func gridPos(lo, span, i, n int) int {
+	if n <= 1 {
+		return lo + span/2
+	}
+	return lo + span*i/(n-1)
 }
 
 // gradMag returns the gradient-magnitude of luma (tone-robust for matching linear vs gamma images).
@@ -116,6 +129,11 @@ func ncc(a, b []float64) float64 {
 // Estimate computes the affine aligning mov to ref (both must be the same dimensions).
 func Estimate(ref, mov *imaging.Image, opts Options) Affine {
 	o := def(opts)
+	// A degenerate reference has nothing to register against, and ref.W == 0 would be
+	// an integer divide-by-zero in the working-height computation below.
+	if ref == nil || mov == nil || ref.W < 1 || ref.H < 1 || mov.W < 1 || mov.H < 1 {
+		return Identity()
+	}
 	// downsample to working width
 	ww := o.WorkWidth
 	if ww > ref.W {
@@ -158,9 +176,9 @@ func Estimate(ref, mov *imaging.Image, opts Options) Affine {
 		return at(sx, sy)
 	}
 	for gy := range o.GridY {
-		cy := margin + (wh-2*margin)*gy/(o.GridY-1)
+		cy := gridPos(margin, wh-2*margin, gy, o.GridY)
 		for gx := range o.GridX {
-			cx := margin + (ww-2*margin)*gx/(o.GridX-1)
+			cx := gridPos(margin, ww-2*margin, gx, o.GridX)
 			refP := patchAt(gr, cx, cy)
 			// texture gate
 			var s float64

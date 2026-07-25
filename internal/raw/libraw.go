@@ -124,7 +124,10 @@ func Decode(path string, o Opts) (*imaging.Image, *Meta, error) {
 		return nil, nil, fmt.Errorf("unexpected colors=%d (want 3)", colors)
 	}
 	// Copy the LibRaw-owned buffer into Go memory before we release it.
-	buf := C.GoBytes(unsafe.Pointer(&pi.data[0]), C.int(n))
+	// gocritic analyses the cgo-expanded form of this line and misreads it (it reports
+	// underef here, and dupSubExpr if the expression is spelled &pi.data instead); both
+	// are false positives on the standard cgo flexible-array idiom.
+	buf := C.GoBytes(unsafe.Pointer(&pi.data[0]), C.int(n)) //nolint:gocritic // cgo flexible-array member
 
 	im := imaging.New(w, h)
 	switch bits {

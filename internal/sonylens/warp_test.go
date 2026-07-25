@@ -1,7 +1,11 @@
 package sonylens
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/invis/arw2uhdr/internal/imaging"
@@ -95,4 +99,114 @@ func TestVignettingDisabledIsPhotometricIdentity(t *testing.T) {
 
 func sonyWarpForTest(im *imaging.Image, cp *CorrParams) *imaging.Image {
 	return Warp(im, cp, WarpConfig{CropScale: 1.0, ApplyCA: false})
+}
+
+// degenerateWarpCases are correction profiles that advertise a correction via a Has*
+// bit but carry no usable knots. factorSpline returns nil for an empty knot slice, so
+// each of these used to reach a nil *cubicSpline inside the pixel loop.
+var degenerateWarpCases = map[string]struct {
+	cp  *CorrParams
+	cfg WarpConfig
+}{
+	"ca-flag-no-knots": {
+		cp:  &CorrParams{HasCA: true, CATotal: 22},
+		cfg: WarpConfig{CropScale: 1, ApplyCA: true},
+	},
+	"ca-flag-empty-slices": {
+		cp:  &CorrParams{HasCA: true, CARed: []int16{}, CABlue: []int16{}},
+		cfg: WarpConfig{CropScale: 1, ApplyCA: true},
+	},
+	"ca-single-knot": {
+		cp:  &CorrParams{HasCA: true, CATotal: 2, CARed: []int16{512}, CABlue: []int16{-512}},
+		cfg: WarpConfig{CropScale: 1, ApplyCA: true},
+	},
+	"vignetting-flag-no-knots": {
+		cp:  &CorrParams{HasVignetting: true, VignettingN: 16},
+		cfg: WarpConfig{CropScale: 1, ApplyVignetting: true},
+	},
+	"distortion-flag-no-knots": {
+		cp:  &CorrParams{HasDistortion: true, DistortionN: 11},
+		cfg: WarpConfig{CropScale: 1},
+	},
+	"nil-params": {
+		cp:  nil,
+		cfg: WarpConfig{CropScale: 1, ApplyCA: true, ApplyVignetting: true},
+	},
+	"everything-empty": {
+		cp:  &CorrParams{HasDistortion: true, HasCA: true, HasVignetting: true},
+		cfg: WarpConfig{CropScale: 1, ApplyCA: true, ApplyVignetting: true},
+	},
+}
+
+// TestWarpDegenerateProfiles runs each degenerate profile in a subprocess. The nil
+// deref this guards against fires inside a goroutine spawned by imaging.ParallelBands,
+// so recover() in this process cannot catch it — the test binary dies outright and
+// takes every other test in the package with it. Re-executing the test binary per case
+// turns that crash into a normal, attributable test failure.
+func TestWarpDegenerateProfiles(t *testing.T) {
+	if name := os.Getenv("SONYLENS_WARP_CASE"); name != "" {
+		runDegenerateWarpCase(name)
+		return
+	}
+	for name := range degenerateWarpCases {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestWarpDegenerateProfiles$", "-test.v")
+			cmd.Env = append(os.Environ(), "SONYLENS_WARP_CASE="+name)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Warp failed for profile %q: %v\n%s", name, err, headLines(out, 8))
+			}
+		})
+	}
+}
+
+// runDegenerateWarpCase is the subprocess body: warp a small image with the named
+// profile and check the result is well formed. It exits non-zero (or crashes) on
+// failure, which the parent reports.
+func runDegenerateWarpCase(name string) {
+	c, ok := degenerateWarpCases[name]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "unknown case %q\n", name)
+		os.Exit(1)
+	}
+	const W, H = 48, 32
+	src := imaging.New(W, H)
+	for y := range H {
+		for x := range W {
+			src.Set(x, y, float32(x)/W, float32(y)/H, 0.5)
+		}
+	}
+	out := Warp(src, c.cp, c.cfg)
+	if out == nil || out.W != W || out.H != H {
+		fmt.Fprintf(os.Stderr, "case %q: bad output dimensions\n", name)
+		os.Exit(1)
+	}
+	for i, v := range out.Pix {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			fmt.Fprintf(os.Stderr, "case %q: non-finite pixel %d = %v\n", name, i, v)
+			os.Exit(1)
+		}
+	}
+	// With no usable knots the geometry must be untouched, so the warp is the identity.
+	if name == "ca-flag-no-knots" || name == "ca-flag-empty-slices" || name == "everything-empty" ||
+		name == "distortion-flag-no-knots" || name == "vignetting-flag-no-knots" || name == "nil-params" {
+		var maxDiff float64
+		for i := range src.Pix {
+			if d := math.Abs(float64(out.Pix[i] - src.Pix[i])); d > maxDiff {
+				maxDiff = d
+			}
+		}
+		if maxDiff > 1e-3 {
+			fmt.Fprintf(os.Stderr, "case %q: knot-less warp is not the identity, maxDiff=%v\n", name, maxDiff)
+			os.Exit(1)
+		}
+	}
+}
+
+func headLines(b []byte, n int) string {
+	lines := strings.Split(string(b), "\n")
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, "\n")
 }

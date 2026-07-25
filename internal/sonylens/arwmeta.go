@@ -88,7 +88,6 @@ var typeSize = map[uint16]int{
 type entry struct {
 	tag, typ  uint16
 	count     uint32
-	valOff    int // absolute file offset of the value bytes (inline resolved)
 	inlineOff int // offset of the 4-byte value field (for small values)
 }
 
@@ -131,17 +130,42 @@ func (t *tiff) readU32s(e entry) ([]uint32, error) {
 	return out, nil
 }
 
-// readIFD parses the IFD at absolute offset off, returning its entries and the next-IFD offset.
-func (t *tiff) readIFD(off int) (map[uint16]entry, int, error) {
+// Hard caps on attacker-controlled counts. An ARW is untrusted input: every count
+// below is read out of the file itself, so none of them may size an allocation or
+// bound a loop on its own. The measured samples (RX100M7A, ~20 MB each) declare one
+// sub-IFD and at most 35 entries per IFD, so both caps have ample headroom.
+const (
+	// maxIFDPrealloc caps the map pre-allocation hint only; the map still grows if an
+	// IFD genuinely holds more entries. Without it, a declared count of 65535 buys the
+	// attacker a multi-megabyte allocation per IFD for 2 bytes of file.
+	maxIFDPrealloc = 64
+	// maxSubIFDs caps how many sub-IFDs from tag 0x014a are scanned. The tag's count is
+	// bounded only by the file length, so a small file can list one sub-IFD per four
+	// bytes and turn a 400 KB file into minutes of CPU.
+	maxSubIFDs = 32
+)
+
+// readIFD parses the IFD at absolute offset off and returns its entries. The trailing
+// next-IFD pointer is not returned: nothing here walks the IFD chain (IFD0's own next
+// pointer is ignored and the correction tags live under 0x014a), and returning a value
+// every caller discards is the kind of dead surface that hides real bugs.
+func (t *tiff) readIFD(off int) (map[uint16]entry, error) {
 	nEntries, err := t.u16(off)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	m := make(map[uint16]entry, nEntries)
+	n := int(nEntries)
+	// Validate the declared count against the file before sizing anything from it: a
+	// well-formed IFD's entries are all present, so a count that runs past EOF is a
+	// malformed (or crafted) file and there is nothing to gain by starting to parse it.
+	if off+2+12*n > len(t.b) {
+		return nil, fmt.Errorf("IFD at %d declares %d entries, past end of file", off, n)
+	}
+	m := make(map[uint16]entry, min(n, maxIFDPrealloc))
 	p := off + 2
-	for i := range int(nEntries) {
-		if p+12 > len(t.b) {
-			return nil, 0, fmt.Errorf("IFD entry %d out of range", i)
+	for i := range n {
+		if p+12 > len(t.b) { // unreachable given the check above; kept as a belt-and-braces guard
+			return nil, fmt.Errorf("IFD entry %d out of range", i)
 		}
 		tag := t.bo.Uint16(t.b[p:])
 		typ := t.bo.Uint16(t.b[p+2:])
@@ -149,8 +173,7 @@ func (t *tiff) readIFD(off int) (map[uint16]entry, int, error) {
 		m[tag] = entry{tag: tag, typ: typ, count: count, inlineOff: p + 8}
 		p += 12
 	}
-	next, _ := t.u32(p)
-	return m, int(next), nil
+	return m, nil
 }
 
 // ReadARW parses the embedded correction parameters from an ARW file.
@@ -183,7 +206,7 @@ func parseARW(b []byte) (*CorrParams, error) {
 		return nil, err
 	}
 
-	ifd0, _, err := t.readIFD(int(ifd0Off))
+	ifd0, err := t.readIFD(int(ifd0Off))
 	if err != nil {
 		return nil, fmt.Errorf("read IFD0: %w", err)
 	}
@@ -201,6 +224,10 @@ func parseARW(b []byte) (*CorrParams, error) {
 	var subOffs []int
 	if e, ok := ifd0[tagSubIFDs]; ok {
 		if offs, err := t.readU32s(e); err == nil {
+			if len(offs) > maxSubIFDs {
+				offs = offs[:maxSubIFDs]
+			}
+			subOffs = make([]int, 0, len(offs))
 			for _, o := range offs {
 				subOffs = append(subOffs, int(o))
 			}
@@ -212,7 +239,7 @@ func parseARW(b []byte) (*CorrParams, error) {
 
 	// Scan each sub-IFD for the correction tags; take the first that carries them.
 	for _, so := range subOffs {
-		sub, _, err := t.readIFD(so)
+		sub, err := t.readIFD(so)
 		if err != nil {
 			continue
 		}
