@@ -158,10 +158,12 @@ func TestReadIFDRejectsOverDeclaredEntryCount(t *testing.T) {
 // A crafted file declaring a huge number of sub-IFDs must not be able to buy minutes
 // of CPU and gigabytes of allocation for a few hundred kilobytes of input.
 //
-// Measured on this file before the caps were added: 400 KB of input took 2m36s and
-// allocated 500 GB (the per-IFD map was pre-sized from the file's own 65535 count, and
-// every one of the 100000 declared sub-IFDs got one). After: ~0.5 ms and 0.4 MB, the
-// bulk of which is the offset array itself.
+// Measured on this file with the caps hand-reverted: 391 KB of input took 3m43.8s,
+// allocated 325.5 GB cumulatively and peaked at 139.9 MB RSS -- the per-IFD map was
+// pre-sized from the file's own declared 65535 count, and every one of the 100000
+// declared sub-IFDs bought another one. With the caps in place the same input costs
+// 604 us, 0.39 MB allocated and 1.5 MB peak RSS; the bulk of the 0.39 MB is the
+// offset array itself. That is ~370000x faster for ~855000x less allocation.
 func TestParseARWSubIFDFloodIsBounded(t *testing.T) {
 	const nSub = 100000
 	b := craftSubIFDFlood(nSub)
