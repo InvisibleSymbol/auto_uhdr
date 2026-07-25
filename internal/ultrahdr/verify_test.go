@@ -43,8 +43,9 @@ func TestVerifyRejectsGarbage(t *testing.T) {
 	}
 }
 
-// Re-encoding an already-Ultra-HDR file must drop the old XMP/MPF and still verify
-// (exercises the marker walker's existing-segment removal).
+// Re-encoding an already-Ultra-HDR file must drop the old XMP/MPF and the previously
+// appended gain map, and still verify (exercises the marker walker's existing-segment
+// removal and the truncation of the scan at the base's own EOI).
 func TestReEncodeIsIdempotentlyValid(t *testing.T) {
 	once := sampleUltraHDR(t)
 	gm := &gainmap.GainMap{W: 8, H: 8, Channels: 1, Pix: make([]uint8, 64)}
@@ -55,5 +56,16 @@ func TestReEncodeIsIdempotentlyValid(t *testing.T) {
 	}
 	if err := Verify(twice); err != nil {
 		t.Errorf("re-encoded file failed verify: %v", err)
+	}
+	// Verify alone is not enough: a primary that swallowed the previous file's appended
+	// gain map is still structurally "valid". The new primary is the old *primary* plus
+	// fresh XMP/MPF, so it must be shorter than the whole file it was made from.
+	newStart, _, err := locateGainMap(twice)
+	if err != nil {
+		t.Fatalf("locateGainMap on the re-encoded file: %v", err)
+	}
+	if newStart >= len(once) {
+		t.Errorf("re-encoded primary is %d bytes, >= the entire previous file (%d bytes): "+
+			"the previously appended gain map was folded into the primary image", newStart, len(once))
 	}
 }

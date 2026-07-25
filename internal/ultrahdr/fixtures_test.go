@@ -110,6 +110,36 @@ func realisticBase(t *testing.T, w, h int, exifXMP bool) []byte {
 	return out
 }
 
+// multiScanJPEG returns a structurally valid multi-scan (progressive-shaped) JPEG whose
+// entropy-coded data contains stuffed FF 00 bytes and restart markers, and whose second
+// scan is preceded by a COM segment carrying a decoy FF D9 in its payload. Anything after
+// the real EOI is trailing data that does not belong to the image.
+//
+// It is deliberately not decodable: the point is the marker structure, not the pixels.
+func multiScanJPEG(trailer []byte) (file []byte, decoy []byte, realEOI int) {
+	decoy = []byte("COM-with-decoy-EOI\xFF\xD9-inside")
+	entropy := []byte{
+		0x12, 0x34, 0xFF, 0x00, 0x56, // stuffed FF data byte
+		0xFF, 0xD0, 0x78, 0x9A, // RST0
+		0xFF, 0xD7, 0xBC, // RST7
+		0xFF, 0x00, 0xFF, 0x00,
+	}
+	out := []byte{0xFF, 0xD8}
+	out = append(out, jfifAPP0()...)
+	out = append(out, markerSeg(0xDB, []byte{0x00, 0x11, 0x22})...) // DQT
+	out = append(out, markerSeg(0xC0, []byte{0x08, 0x00, 0x10})...) // SOF0
+	out = append(out, markerSeg(0xDA, []byte{0x01, 0x00, 0x00})...) // SOS #1
+	out = append(out, entropy...)
+	out = append(out, markerSeg(0xFE, decoy)...)                    // COM between scans
+	out = append(out, markerSeg(0xC4, []byte{0x00, 0x01})...)       // DHT between scans
+	out = append(out, markerSeg(0xDA, []byte{0x01, 0x00, 0x00})...) // SOS #2
+	out = append(out, entropy...)
+	realEOI = len(out)
+	out = append(out, 0xFF, 0xD9)
+	out = append(out, trailer...)
+	return out, decoy, realEOI
+}
+
 // countMarkers reports how many FFxx segments with the given marker appear in the header
 // chain of a JPEG (the walk stops at SOS, so entropy-coded data is never counted).
 func countMarkers(t *testing.T, data []byte, marker byte, payloadPrefix string) int {

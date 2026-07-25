@@ -62,6 +62,67 @@ func TestEncodeKeepsExifThatEmbedsXMP(t *testing.T) {
 	}
 }
 
+// The primary image ends at its own EOI. Bytes that follow it in the input — an already
+// appended gain map, an appended thumbnail, an editor's scratch data — are not part of the
+// image being encoded and must not be copied into the declared primary.
+func TestEncodeTruncatesTrailingDataAtEOI(t *testing.T) {
+	trailer := []byte("TRAILING-JUNK-NOT-PART-OF-THE-IMAGE")
+	base, decoy, _ := multiScanJPEG(trailer)
+	gm, meta := sampleGainMap(8, 6, 1)
+	out, err := Encode(base, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gmStart, _, err := locateGainMap(out)
+	if err != nil {
+		t.Fatalf("locateGainMap on the encoded file: %v", err)
+	}
+	primary := out[:gmStart]
+	if len(primary) < 2 || primary[len(primary)-2] != 0xFF || primary[len(primary)-1] != 0xD9 {
+		t.Errorf("primary does not end at an EOI (last two bytes %X)", primary[len(primary)-2:])
+	}
+	if bytes.Contains(primary, trailer) {
+		t.Errorf("trailing data after the base's EOI was folded into the primary image")
+	}
+	// The decoy FF D9 lives inside a COM segment between two scans; a scanner that walks
+	// segment lengths keeps it, a naive search for FF D9 would have truncated there.
+	if !bytes.Contains(primary, decoy) {
+		t.Error("primary was truncated at the decoy FF D9 inside a COM segment")
+	}
+}
+
+// Re-encoding an already-Ultra-HDR file must drop the old XMP/MPF *and* the gain map that
+// was appended after the base's EOI, instead of declaring it part of the new primary.
+func TestReEncodeDropsThePreviousGainMap(t *testing.T) {
+	once := sampleUltraHDR(t)
+	oldStart, oldSize, err := locateGainMap(once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGM := bytes.Clone(once[oldStart : oldStart+oldSize])
+
+	gm, meta := sampleGainMap(8, 8, 1)
+	twice, err := Encode(once, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newStart, newSize, err := locateGainMap(twice)
+	if err != nil {
+		t.Fatalf("locateGainMap on the re-encoded file: %v", err)
+	}
+	primary := twice[:newStart]
+	if primary[len(primary)-2] != 0xFF || primary[len(primary)-1] != 0xD9 {
+		t.Errorf("re-encoded primary does not end at an EOI (last two bytes %X)", primary[len(primary)-2:])
+	}
+	if bytes.Contains(primary, oldGM) {
+		t.Errorf("the previous gain map (%d bytes) is still inside the declared primary (%d bytes)",
+			len(oldGM), len(primary))
+	}
+	if newStart+newSize != len(twice) {
+		t.Errorf("MPF image-2 %d+%d != file length %d", newStart, newSize, len(twice))
+	}
+}
+
 func TestEncodeStructure(t *testing.T) {
 	base := tinyJPEG(t, 64, 48)
 	gm := &gainmap.GainMap{W: 16, H: 12, Channels: 1, Pix: make([]uint8, 16*12)}
