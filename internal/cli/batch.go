@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/invis/arw2uhdr"
 )
@@ -65,20 +64,44 @@ func RunBatch(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	conv := arw2uhdr.New(opts)
+	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, *jobs, *skip)
+	fmt.Printf("batch: done (%s)\n", tally.summary())
+	return tally.exit()
+}
+
+// pairConverter is the slice of *arw2uhdr.Converter that the batch worker pool actually uses.
+// Naming it lets the tests drive the pool with a fake instead of a 20 MP RAW decode, which is
+// why batch.go had no tests at all.
+type pairConverter interface {
+	Convert(ctx context.Context, in arw2uhdr.Input) (*arw2uhdr.Result, error)
+}
+
+// batchTally records the fate of every discovered pair. The four buckets always sum to the
+// number of pairs, which is the invariant the old "len(pairs) - nFail" arithmetic broke.
+type batchTally struct {
+	ok        int // converted and written
+	failed    int // conv.Convert returned an error
+	skipped   int // -skip-existing found the output already there
+	abandoned int // never started: the context was cancelled before we got to it
+}
+
+// runBatchPairs converts pairs with a bounded worker pool and tallies the outcomes.
+func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Input, jobs int, skip bool) batchTally {
 	var (
-		wg     sync.WaitGroup
-		mu     sync.Mutex
-		failed atomic.Int64
-		sem    = make(chan struct{}, max(*jobs, 1))
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		t       batchTally
+		skipped int // main goroutine only, so it needs no lock
+		sem     = make(chan struct{}, jobs)
 	)
 	for _, in := range pairs {
 		if ctx.Err() != nil {
 			break
 		}
-		if *skip {
+		if skip {
 			if _, err := os.Stat(in.Output); err == nil {
 				fmt.Printf("SKIP  %s\n", filepath.Base(in.Output))
+				skipped++
 				continue
 			}
 		}
@@ -91,21 +114,44 @@ func RunBatch(args []string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				failed.Add(1)
+				t.failed++
 				fmt.Fprintf(os.Stderr, "FAIL  %s: %v\n", filepath.Base(in.ARW), err)
 				return
 			}
+			t.ok++
 			fmt.Printf("OK    %s -> %s (%.1fs)\n", filepath.Base(in.ARW), filepath.Base(res.Output), float64(res.ElapsedMs)/1000)
 		}(in)
 	}
 	wg.Wait()
 
-	nFail := failed.Load()
-	fmt.Printf("batch: done (%d ok, %d failed)\n", int64(len(pairs))-nFail, nFail)
-	if nFail > 0 {
-		return &ExitError{Code: ExitEncode, Message: ""}
+	t.skipped = skipped
+	// Whatever is left never ran: the loop broke out on a cancelled context.
+	t.abandoned = len(pairs) - t.ok - t.failed - t.skipped
+	return t
+}
+
+// summary renders the counts, mentioning the skipped and abandoned buckets only when they are
+// non-empty so the ordinary line stays short.
+func (t batchTally) summary() string {
+	s := fmt.Sprintf("%d ok, %d failed", t.ok, t.failed)
+	if t.skipped > 0 {
+		s += fmt.Sprintf(", %d skipped", t.skipped)
 	}
-	return nil
+	if t.abandoned > 0 {
+		s += fmt.Sprintf(", %d not started: interrupted", t.abandoned)
+	}
+	return s
+}
+
+// exit maps the tally to the process exit status.
+//
+// Anything that did not convert is a non-zero exit: reporting 0 after abandoning half a run on
+// Ctrl-C is the same lie as counting those pairs as ok.
+func (t batchTally) exit() error {
+	if t.failed == 0 && t.abandoned == 0 {
+		return nil
+	}
+	return &ExitError{Code: ExitEncode, Message: ""}
 }
 
 // discoverPairs walks roots for *.arw files that have a sibling JPEG, returning

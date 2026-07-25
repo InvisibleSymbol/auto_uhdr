@@ -1,12 +1,116 @@
 package cli
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/invis/arw2uhdr"
 )
+
+// fakeConverter stands in for *arw2uhdr.Converter so the pool can be exercised without a RAW
+// decode. fail maps an ARW base name to the error Convert should return for it.
+type fakeConverter struct {
+	mu   sync.Mutex
+	fail map[string]error
+	seen []string
+}
+
+func (f *fakeConverter) Convert(ctx context.Context, in arw2uhdr.Input) (*arw2uhdr.Result, error) {
+	f.mu.Lock()
+	f.seen = append(f.seen, filepath.Base(in.ARW))
+	err := f.fail[filepath.Base(in.ARW)]
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, &arw2uhdr.StageError{Stage: arw2uhdr.StageDecode, Err: cerr}
+	}
+	return &arw2uhdr.Result{Output: in.Output, ElapsedMs: 1}, nil
+}
+
+// inputs builds n throwaway pairs whose outputs live in dir.
+func inputs(dir string, names ...string) []arw2uhdr.Input {
+	pairs := make([]arw2uhdr.Input, 0, len(names))
+	for _, n := range names {
+		pairs = append(pairs, arw2uhdr.Input{
+			ARW:    filepath.Join(dir, n+".ARW"),
+			JPEG:   filepath.Join(dir, n+".JPG"),
+			Output: filepath.Join(dir, n+"_uhdr.jpg"),
+		})
+	}
+	return pairs
+}
+
+func stageErr(s arw2uhdr.Stage) error {
+	return &arw2uhdr.StageError{Stage: s, Err: fmt.Errorf("synthetic %s failure", s)}
+}
+
+// TestBatchTallyCountsOnlySuccesses pins the fix for the summary line deriving "ok" as
+// len(pairs)-nFail, which put every skipped and every abandoned pair in the ok bucket.
+func TestBatchTallyCountsOnlySuccesses(t *testing.T) {
+	dir := t.TempDir()
+	pairs := inputs(dir, "A", "B", "C", "D", "E")
+	conv := &fakeConverter{fail: map[string]error{"B.ARW": stageErr(arw2uhdr.StageRender)}}
+
+	// C's output already exists, so -skip-existing skips it.
+	writeFile(t, filepath.Join(dir, "C_uhdr.jpg"), "already here")
+
+	got := runBatchPairs(context.Background(), conv, pairs, 2, true)
+	want := batchTally{ok: 3, failed: 1, skipped: 1, abandoned: 0}
+	if got != want {
+		t.Errorf("tally = %+v, want %+v", got, want)
+	}
+	if n := got.ok + got.failed + got.skipped + got.abandoned; n != len(pairs) {
+		t.Errorf("buckets sum to %d, want %d (every pair must land in exactly one)", n, len(pairs))
+	}
+	if s := got.summary(); s != "3 ok, 1 failed, 1 skipped" {
+		t.Errorf("summary = %q, want %q", s, "3 ok, 1 failed, 1 skipped")
+	}
+}
+
+// TestBatchCancelledPairsAreNotOk covers the Ctrl-C case the review calls out: a 200-image run
+// interrupted early used to report almost all of them as converted, and exit 0.
+func TestBatchCancelledPairsAreNotOk(t *testing.T) {
+	dir := t.TempDir()
+	pairs := inputs(dir, "A", "B", "C", "D", "E", "F")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // interrupted before any pair starts
+
+	conv := &fakeConverter{}
+	got := runBatchPairs(ctx, conv, pairs, 2, false)
+	if got.ok != 0 {
+		t.Errorf("ok = %d, want 0; nothing ran under a cancelled context", got.ok)
+	}
+	if got.abandoned != len(pairs) {
+		t.Errorf("abandoned = %d, want %d", got.abandoned, len(pairs))
+	}
+	if len(conv.seen) != 0 {
+		t.Errorf("converted %v under a cancelled context, want none", conv.seen)
+	}
+	if s := got.summary(); s != "0 ok, 0 failed, 6 not started: interrupted" {
+		t.Errorf("summary = %q", s)
+	}
+	var ee *ExitError
+	if err := got.exit(); !errors.As(err, &ee) {
+		t.Errorf("interrupted run returned %v, want a non-zero ExitError", err)
+	}
+}
+
+// TestBatchAllOkExitsZero guards the propagation change against turning clean runs non-zero.
+func TestBatchAllOkExitsZero(t *testing.T) {
+	dir := t.TempDir()
+	got := runBatchPairs(context.Background(), &fakeConverter{}, inputs(dir, "A", "B"), 2, false)
+	if got.ok != 2 || got.exit() != nil {
+		t.Errorf("tally = %+v, exit = %v; want 2 ok and nil", got, got.exit())
+	}
+}
 
 // twoDirsSameName builds two sibling directories that each hold NAME.ARW + NAME.JPG -- the
 // "one shoot, two memory cards" layout that made `batch -o DIR` silently drop output.
