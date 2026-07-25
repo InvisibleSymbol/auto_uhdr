@@ -2,10 +2,32 @@ package cli
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
+	"math"
 	"os"
 
 	"github.com/invis/arw2uhdr"
+)
+
+// Numeric flag bounds. Every one is derived from what the pipeline actually does with the
+// value downstream, so that a rejected value is one the code would otherwise have silently
+// clamped, silently ignored, or turned into a degenerate result.
+const (
+	// maxStops is the first boost, in stops, the float32 HDR pixel cannot hold:
+	// float32(math.Exp2(128)) measures as +Inf while 127.999 is finite. hdrbuild writes
+	// out.Pix as []float32, so 128 stops is unrepresentable no matter which knob got there.
+	maxStops = 128.0
+	// maxBoostCurve: logBoostCurve is maxStops*log1p(b*t)/log1p(b). Measured at maxStops=3,
+	// b=1e6 already maps a gain 1% of the ceiling to 2.000 stops (67% of it) — the curve is a
+	// step well before this; past it the value only creeps toward its b->inf limit (2.98 at 1e300).
+	maxBoostCurve = 1e6
+	// maxGainMapScale: gain-map dimensions are (W+sf-1)/sf. Measured at W=8000: sf=65536 already
+	// gives a 1x1 map, and near math.MaxInt the W+sf-1 rounding overflows to a 0x0 one.
+	maxGainMapScale = 1 << 16
+	// maxJobs bounds the batch worker pool. batch's own flag help puts a job at ~1.5 GB at 20 MP,
+	// so this is a sanity cap: without it, a typo silently sizes a pool no machine can run.
+	maxJobs = 1024
 )
 
 // convertFlags holds the conversion knobs shared by the convert and batch commands.
@@ -65,8 +87,83 @@ func (c *convertFlags) register(fs *flag.FlagSet) {
 	fs.BoolVar(&c.verbose, "v", false, "verbose progress to stderr")
 }
 
+// checkRange rejects v when it falls outside [lo, hi], treating either end as exclusive when
+// asked. NaN is rejected explicitly because every comparison against it is false — and
+// strconv.ParseFloat, which flag.Float64Var uses, happily accepts "NaN" and "Inf".
+func checkRange(name string, v, lo, hi float64, loOpen, hiOpen bool) error {
+	span := fmt.Sprintf("%g, %g", lo, hi)
+	if loOpen {
+		span = "(" + span
+	} else {
+		span = "[" + span
+	}
+	if hiOpen {
+		span += ")"
+	} else {
+		span += "]"
+	}
+	if math.IsNaN(v) {
+		return usageErr("--%s is not a number: must be in %s", name, span)
+	}
+	if v < lo || (loOpen && v == lo) || v > hi || (hiOpen && v == hi) {
+		return usageErr("--%s %g out of range: must be in %s", name, v, span)
+	}
+	return nil
+}
+
+// validateRanges rejects out-of-range numeric flags with a usage error rather than letting the
+// pipeline clamp them into something the user did not ask for and never hear about it. The
+// bound constants above carry the derivation; the comments here name the clamp being replaced.
+func (c *convertFlags) validateRanges() error {
+	for _, ck := range []struct {
+		name           string
+		v, lo, hi      float64
+		loOpen, hiOpen bool
+	}{
+		// hdrbuild floors negatives with math.Max(o.Strength, 0), so a negative is silently 0.
+		// In highlight mode the value is stops, hence the float32 ceiling.
+		{"strength", c.strength, 0, maxStops, false, true},
+		// Threshold is compared against SDR luma, which linearizeSRGB puts in [0,1]. Measured
+		// gate values: at threshold -1 the gate is 1 even at luma 0 (pure black boosted); at 1.0
+		// and above it is 0 everywhere, which is the documented "off" and stays legal.
+		{"threshold", c.threshold, 0, 1, false, false},
+		// A span in that same [0,1] luma domain; a span wider than the domain never completes.
+		// Negatives put rampHi below Threshold, which xmath.Smoothstep degenerates to exactly
+		// the rampWidth == 0 step (measured: Smoothstep(0.5,0.1,0.6) == Smoothstep(0.5,0.5,0.6)).
+		{"ramp-width", c.rampWidth, 0, 1, false, false},
+		// 0 makes softShoulder pin every pixel to 2^0 = 1.0 while gainmap.Compute reads 0 as
+		// "derive the cap from the data" — two different meanings for one value. Negatives invert
+		// xmath.Clamp's bounds (measured: Clamp(2, 0, -1) == -1), i.e. they darken.
+		{"max-boost", c.maxBoost, 0, maxStops, true, true},
+		// hdrbuild applies xmath.Clamp01 to it, so anything outside [0,1] is silently clamped.
+		{"chroma", c.chroma, 0, 1, false, false},
+		// logBoostCurve is the identity for b <= 0, so a negative is silently "off".
+		{"boost-curve", c.boostCurve, 0, maxBoostCurve, false, false},
+		// Stops added straight to the boost exponent. Negatives are discarded by the gain map's
+		// MinLog2 = 0 floor (Clamp01 in encodeGain), so they cannot darken but do nothing.
+		{"raw-lift", c.rawLift, 0, maxStops, false, true},
+	} {
+		if err := checkRange(ck.name, ck.v, ck.lo, ck.hi, ck.loOpen, ck.hiOpen); err != nil {
+			return err
+		}
+	}
+	// gainmap.Compute silently raises ScaleFactor < 1 to 1.
+	if c.gmScale < 1 || c.gmScale > maxGainMapScale {
+		return usageErr("--gainmap-scale %d out of range: must be in [1, %d]", c.gmScale, maxGainMapScale)
+	}
+	// image/jpeg clips Quality to [1,100] (writer.go), and ultrahdr.Encode replaces <= 0 with 90.
+	if c.gmQuality < 1 || c.gmQuality > 100 {
+		return usageErr("--gainmap-quality %d out of range: must be in [1, 100]", c.gmQuality)
+	}
+	return nil
+}
+
 func (c *convertFlags) options() (arw2uhdr.Options, error) {
 	o := arw2uhdr.DefaultOptions()
+
+	if err := c.validateRanges(); err != nil {
+		return o, err
+	}
 
 	switch c.hdrMode {
 	case "raw":

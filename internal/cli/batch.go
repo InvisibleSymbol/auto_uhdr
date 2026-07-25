@@ -38,6 +38,10 @@ func RunBatch(args []string) error {
 	if len(roots) == 0 {
 		return usageErr("batch: missing <dir|file>...")
 	}
+	// The pool size used to be max(*jobs, 1), which turned -j 0 and -j -4 into a silent 1.
+	if *jobs < 1 || *jobs > maxJobs {
+		return usageErr("-j %d out of range: must be in [1, %d]", *jobs, maxJobs)
+	}
 	opts, err := cf.options()
 	if err != nil {
 		return err
