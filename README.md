@@ -74,9 +74,9 @@ Key `convert` / `batch` flags:
 | flag | default | meaning |
 |---|---|---|
 | `--hdr-mode` | raw | `raw` (RAW-driven, JPEG-gated), `highlight` (synthetic boost), or `develop` |
-| `--strength` | 1.0 | multiplier on the RAW gain (raw mode); stops of boost (highlight mode) |
-| `--threshold` | 0.5 | JPEG-luma gate below which nothing is boosted |
-| `--ramp-width` | 0.35 | luma span over which the gate opens fully |
+| `--strength` | 1.0 | raw mode: a dimensionless multiplier on the *measured* RAW/JPEG ratio — 1.0 is exactly what the RAW says, 2.0 doubles it in the log domain, so its effect depends on the scene. Highlight mode: stops of display boost at the plateau. `0` means no boost in either mode, and negatives are floored at 0 |
+| `--threshold` | 0.5 | JPEG-luma where the boost ramp begins (lower reaches more of the image). At or above `1.0` nothing is boosted, including pure white |
+| `--ramp-width` | 0.35 | luma span over which the boost reaches full strength. `0` is a hard step at `--threshold`, not an error |
 | `--max-boost` | 3.0 | total-boost ceiling in stops (soft shoulder) |
 | `--chroma` | 0.3 | RGB gain saturation, 0..1 (0 = neutral, 1 = full per-channel colour) |
 | `--chroma-track` | off | ramp `--chroma` with JPEG brightness (neutral midtones, full colour in highlights) |
@@ -98,6 +98,10 @@ the file it just wrote) and `--json` (machine-readable result on stdout). `batch
 (parallel jobs, default 2), `-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
 `inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
 parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
+
+As of this change every numeric flag is range-checked: a value outside its accepted range exits `2`
+(usage) with a message naming the flag, rather than being silently clamped downstream or coerced
+back to the default.
 
 Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metadata · `6` render ·
 `7` encode · `8` write.
