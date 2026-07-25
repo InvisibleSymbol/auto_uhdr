@@ -146,7 +146,9 @@ res, err := conv.Convert(ctx, in)
 ```
 
 The default implementations are exported constructors (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`,
-`NewHighlightRenderer`, `NewGoEncoder`), so a custom stage can wrap and delegate to them.
+`NewRawBoostRenderer`, `NewGoEncoder`), so a custom stage can wrap and delegate to them.
+(`NewHighlightRenderer` is kept as a deprecated alias for `NewRawBoostRenderer`: it never built the
+`highlight` mode — use `--hdr-mode highlight`, or `Options.Mode = HDRHighlight`, for that.)
 
 ## Repository layout
 

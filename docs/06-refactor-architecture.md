@@ -11,8 +11,8 @@ default implementation, composed by a `Converter`:
 
 ```
 RawDecoder        LensCorrector          HDRRenderer         UltraHDREncoder
-  (LibRaw)   →   (Sony embedded    →   (highlight        →   (pure-Go gain map
-                  profile + warp)       recovery + boost)      + JPEG_R container)
+  (LibRaw)   →   (Sony embedded    →   (RAW-driven,      →   (pure-Go gain map
+                  profile + warp)       JPEG-gated boost)      + JPEG_R container)
 ```
 
 - **RawDecoder** — `Decode(ctx, arwPath) (*Image, *RawMeta, error)`
@@ -45,8 +45,11 @@ persistence to abstract; the pipeline is a stateless transform.
   Stage implementations live in `internal/*`; the root package adapts them.
 - `New(Options)` wires the defaults from a flat, primitive/enum `Options` surface
   (no internal option structs leak into the public API). The exported constructors
-  (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`, `NewHighlightRenderer`,
-  `NewGoEncoder`) let a custom stage wrap and delegate to a default.
+  (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`, `NewRawBoostRenderer`,
+  `NewGoEncoder`) let a custom stage wrap and delegate to a default. The default
+  renderer builds `hdrbuild.ModeRawBoost`, matching the shipped `--hdr-mode raw`
+  default; `NewHighlightRenderer` remains only as a deprecated alias for it, and
+  never selected the `highlight` mode despite the name.
 - `context.Context` is checked at every stage boundary. The LibRaw decode is a
   blocking C call and cannot be interrupted mid-flight, so cancellation is a
   between-stages guarantee, not a mid-stage one.
