@@ -165,8 +165,13 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 	return out, abs, nil
 }
 
+// isXMPSeg reports whether seg is an XMP APP1 segment. The namespace must sit immediately
+// after the 2-byte length field, where the XMP spec puts it — searching the whole segment
+// would also match an Exif APP1 that embeds an XMP packet in TIFF tag 0x02BC, and dropping
+// that segment would take the camera's Exif with it.
 func isXMPSeg(seg []byte, marker byte) bool {
-	return marker == 0xE1 && bytes.Contains(seg, []byte("http://ns.adobe.com/xap/1.0/"))
+	const ns = "http://ns.adobe.com/xap/1.0/"
+	return marker == 0xE1 && len(seg) >= 4+len(ns) && string(seg[4:4+len(ns)]) == ns
 }
 func isMPFSeg(seg []byte, marker byte) bool {
 	return marker == 0xE2 && len(seg) >= 8 && bytes.Equal(seg[4:8], []byte("MPF\x00"))

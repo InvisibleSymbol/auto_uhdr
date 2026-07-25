@@ -25,6 +25,43 @@ func tinyJPEG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
+// isXMPSeg must key off the namespace sitting immediately after the APP1 length field,
+// not off its presence anywhere in the segment: an Exif APP1 can embed a whole XMP packet
+// in TIFF tag 0x02BC, and classifying that as XMP drops the camera's Exif with it.
+func TestIsXMPSegMatchesOnlyTheXMPAPP1(t *testing.T) {
+	if isXMPSeg(exifAPP1(true), 0xE1) {
+		t.Error("Exif APP1 carrying an embedded XMP packet classified as an XMP segment")
+	}
+	if !isXMPSeg(app1XMP("<x/>"), 0xE1) {
+		t.Error("a real XMP APP1 was not recognised")
+	}
+	if isXMPSeg(app1XMP("<x/>"), 0xE2) {
+		t.Error("XMP payload under a non-APP1 marker was recognised")
+	}
+	if isXMPSeg([]byte{0xFF, 0xE1, 0x00, 0x02}, 0xE1) {
+		t.Error("empty APP1 recognised as XMP (short-segment bounds check)")
+	}
+}
+
+// End to end: the Exif block of a base whose Exif embeds XMP must survive Encode.
+func TestEncodeKeepsExifThatEmbedsXMP(t *testing.T) {
+	base := realisticBase(t, 32, 24, true)
+	gm, meta := sampleGainMap(8, 6, 1)
+	out, err := Encode(base, gm, meta, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countMarkers(t, out, 0xE1, "Exif\x00\x00"); n != 1 {
+		t.Errorf("Exif APP1 count = %d, want 1 (the camera's Exif was dropped)", n)
+	}
+	if !bytes.Contains(out, []byte("SONY ILCE-7M4")) {
+		t.Error("Exif Make tag missing from the encoded primary")
+	}
+	if n := countMarkers(t, out, 0xE1, xmpHeader); n != 1 {
+		t.Errorf("XMP APP1 count = %d, want exactly 1 (ours)", n)
+	}
+}
+
 func TestEncodeStructure(t *testing.T) {
 	base := tinyJPEG(t, 64, 48)
 	gm := &gainmap.GainMap{W: 16, H: 12, Channels: 1, Pix: make([]uint8, 16*12)}
