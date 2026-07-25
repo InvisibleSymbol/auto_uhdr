@@ -186,6 +186,23 @@ func TestSavePNG8RoundTripsAndReportsWriteFailures(t *testing.T) {
 	}
 }
 
+// BenchmarkParallelBandsTinyWork isolates the cost of the panic plumbing: the work per band is
+// trivial, so what is being timed is almost entirely the dispatch — one extra deferred recover
+// per band (NOT per pixel) plus one mutex-guarded check after the join. This is the worst case
+// for that overhead; any real image loop does far more work per band.
+func BenchmarkParallelBandsTinyWork(b *testing.B) {
+	const n = 4096
+	dst := make([]float64, n)
+	b.ResetTimer()
+	for range b.N {
+		ParallelBands(n, func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				dst[i] = float64(i) * 0.5
+			}
+		})
+	}
+}
+
 func BenchmarkBoxBlur(b *testing.B) {
 	w, h := 512, 512
 	src := make([]float64, w*h)
