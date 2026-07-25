@@ -63,7 +63,7 @@ func TestBatchTallyCountsOnlySuccesses(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "C_uhdr.jpg"), "already here")
 
 	got := runBatchPairs(context.Background(), conv, pairs, 2, true)
-	want := batchTally{ok: 3, failed: 1, skipped: 1, abandoned: 0}
+	want := batchTally{ok: 3, failed: 1, skipped: 1, abandoned: 0, code: ExitRender}
 	if got != want {
 		t.Errorf("tally = %+v, want %+v", got, want)
 	}
@@ -100,6 +100,51 @@ func TestBatchCancelledPairsAreNotOk(t *testing.T) {
 	var ee *ExitError
 	if err := got.exit(); !errors.As(err, &ee) {
 		t.Errorf("interrupted run returned %v, want a non-zero ExitError", err)
+	}
+}
+
+// TestBatchExitCodePropagation pins the fix for batch returning ExitEncode for every failure,
+// discarding the stage codes the README publishes as a scripting contract.
+func TestBatchExitCodePropagation(t *testing.T) {
+	cases := []struct {
+		name string
+		fail map[string]error
+		want ExitCode
+	}{
+		{"decode", map[string]error{"A.ARW": stageErr(arw2uhdr.StageDecode)}, ExitDecode},
+		{"lens", map[string]error{"A.ARW": stageErr(arw2uhdr.StageLens)}, ExitLens},
+		{"input", map[string]error{"A.ARW": stageErr(arw2uhdr.StageInput)}, ExitInput},
+		{"render", map[string]error{"A.ARW": stageErr(arw2uhdr.StageRender)}, ExitRender},
+		{"encode", map[string]error{"A.ARW": stageErr(arw2uhdr.StageEncode)}, ExitEncode},
+		{"write", map[string]error{"A.ARW": stageErr(arw2uhdr.StageWrite)}, ExitWrite},
+		{"unstaged error falls back to encode", map[string]error{"A.ARW": errors.New("plain")}, ExitEncode},
+		{
+			"differing codes take the lowest (earliest) stage",
+			map[string]error{
+				"A.ARW": stageErr(arw2uhdr.StageWrite),
+				"B.ARW": stageErr(arw2uhdr.StageDecode),
+				"C.ARW": stageErr(arw2uhdr.StageEncode),
+			},
+			ExitDecode,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			pairs := inputs(dir, "A", "B", "C", "D")
+			// Run repeatedly: the rule must not depend on which worker finishes first.
+			for i := range 8 {
+				got := runBatchPairs(context.Background(), &fakeConverter{fail: tc.fail}, pairs, 4, false)
+				err := got.exit()
+				var ee *ExitError
+				if !errors.As(err, &ee) {
+					t.Fatalf("run %d: got %v, want an *ExitError", i, err)
+				}
+				if ee.Code != tc.want {
+					t.Fatalf("run %d: exit %d, want %d", i, ee.Code, tc.want)
+				}
+			}
+		})
 	}
 }
 

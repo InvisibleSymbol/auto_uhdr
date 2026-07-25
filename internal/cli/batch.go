@@ -83,6 +83,7 @@ type batchTally struct {
 	failed    int // conv.Convert returned an error
 	skipped   int // -skip-existing found the output already there
 	abandoned int // never started: the context was cancelled before we got to it
+	code      ExitCode
 }
 
 // runBatchPairs converts pairs with a bounded worker pool and tallies the outcomes.
@@ -115,6 +116,7 @@ func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Inp
 			defer mu.Unlock()
 			if err != nil {
 				t.failed++
+				t.note(convertExit(err).Code)
 				fmt.Fprintf(os.Stderr, "FAIL  %s: %v\n", filepath.Base(in.ARW), err)
 				return
 			}
@@ -128,6 +130,18 @@ func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Inp
 	// Whatever is left never ran: the loop broke out on a cancelled context.
 	t.abandoned = len(pairs) - t.ok - t.failed - t.skipped
 	return t
+}
+
+// note folds one failure's exit code into the tally, keeping the numerically lowest.
+//
+// The codes ascend with the pipeline (3 input, 4 decode, 5 lens, 6 render, 7 encode, 8 write),
+// so the lowest is the earliest stage to break -- the first thing worth fixing -- and, unlike
+// "whichever worker finished first", it does not depend on how the pool happened to schedule.
+// A batch of 200 files reports the same code on every run.
+func (t *batchTally) note(code ExitCode) {
+	if t.code == ExitOK || code < t.code {
+		t.code = code
+	}
 }
 
 // summary renders the counts, mentioning the skipped and abandoned buckets only when they are
@@ -146,12 +160,19 @@ func (t batchTally) summary() string {
 // exit maps the tally to the process exit status.
 //
 // Anything that did not convert is a non-zero exit: reporting 0 after abandoning half a run on
-// Ctrl-C is the same lie as counting those pairs as ok.
+// Ctrl-C is the same lie as counting those pairs as ok. Failures carry their own stage code
+// (see note); a run interrupted with no per-pair failure falls back to ExitEncode, which is
+// what batch returned for every failure before, so no code outside the published contract can
+// appear and scripts testing for 7 keep working.
 func (t batchTally) exit() error {
 	if t.failed == 0 && t.abandoned == 0 {
 		return nil
 	}
-	return &ExitError{Code: ExitEncode, Message: ""}
+	code := t.code
+	if code == ExitOK {
+		code = ExitEncode
+	}
+	return &ExitError{Code: code, Message: ""}
 }
 
 // discoverPairs walks roots for *.arw files that have a sibling JPEG, returning
