@@ -2,12 +2,14 @@ package arw2uhdr_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/invis/arw2uhdr"
@@ -102,6 +104,65 @@ func TestConvertWrapsStageError(t *testing.T) {
 	if se.Stage != arw2uhdr.StageDecode {
 		t.Errorf("stage = %q, want decode", se.Stage)
 	}
+}
+
+// TestLensCorrectorReportsMissingProfileDistinctly pins a formatting bug that reached users: the
+// corrector branched on `err != nil || !cp.HasDistortion` and then wrapped err with %w, so the
+// second arm — an ARW that parses fine but carries no distortion data — rendered the literal
+// "embedded lens params unavailable: %!w(<nil>)". Verified pre-fix.
+func TestLensCorrectorReportsMissingProfileDistinctly(t *testing.T) {
+	dir := t.TempDir()
+	noDistortion := filepath.Join(dir, "nodist.arw")
+	if err := os.WriteFile(noDistortion, minimalARW(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := arw2uhdr.NewEmbeddedLensCorrector(arw2uhdr.DefaultOptions())
+	img := &arw2uhdr.Image{W: 2, H: 2, Pix: make([]float32, 12)}
+
+	_, err := c.Correct(context.Background(), img, noDistortion)
+	if err == nil {
+		t.Fatal("an ARW with no distortion parameters must be an error")
+	}
+	if !errors.Is(err, arw2uhdr.ErrNoLensProfile) {
+		t.Errorf("err = %v, want ErrNoLensProfile", err)
+	}
+	if strings.Contains(err.Error(), "%!") {
+		t.Errorf("error message contains a formatting artifact: %q", err.Error())
+	}
+
+	// The other arm — an unreadable file — must still wrap the underlying cause.
+	_, err = c.Correct(context.Background(), img, filepath.Join(dir, "missing.arw"))
+	if err == nil {
+		t.Fatal("an unreadable ARW must be an error")
+	}
+	if errors.Is(err, arw2uhdr.ErrNoLensProfile) {
+		t.Errorf("a read failure was reported as a missing profile: %v", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v, want it to wrap os.ErrNotExist", err)
+	}
+	if strings.Contains(err.Error(), "%!") {
+		t.Errorf("error message contains a formatting artifact: %q", err.Error())
+	}
+}
+
+// minimalARW builds the smallest TIFF the Sony parser accepts: IFD0 with a SubIFDs pointer to an
+// empty sub-IFD. It parses without error and yields no distortion parameters, which is exactly
+// the branch that used to print %!w(<nil>).
+func minimalARW() []byte {
+	b := make([]byte, 32)
+	copy(b[0:], "II")
+	binary.LittleEndian.PutUint16(b[2:], 42)
+	binary.LittleEndian.PutUint32(b[4:], 8)       // IFD0 offset
+	binary.LittleEndian.PutUint16(b[8:], 1)       // one entry
+	binary.LittleEndian.PutUint16(b[10:], 0x014a) // SubIFDs
+	binary.LittleEndian.PutUint16(b[12:], 4)      // LONG
+	binary.LittleEndian.PutUint32(b[14:], 1)      // count
+	binary.LittleEndian.PutUint32(b[18:], 26)     // -> sub-IFD at 26
+	binary.LittleEndian.PutUint32(b[22:], 0)      // no next IFD
+	binary.LittleEndian.PutUint16(b[26:], 0)      // sub-IFD: no entries
+	binary.LittleEndian.PutUint32(b[28:], 0)
+	return b
 }
 
 // TestRendererRejectsMismatchedInputsInsteadOfCrashing covers the library seam the review flagged:

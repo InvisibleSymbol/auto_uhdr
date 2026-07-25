@@ -85,9 +85,15 @@ func (c embeddedLensCorrector) Correct(ctx context.Context, img *Image, arwPath 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// These are two different failures and each gets its own message: formatting a
+	// nil err with %w renders the literal "%!w(<nil>)", which is what a lens whose
+	// profile simply lacks distortion data used to report.
 	cp, err := sonylens.ReadARW(arwPath)
-	if err != nil || !cp.HasDistortion {
-		return nil, fmt.Errorf("embedded lens params unavailable: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("reading embedded lens params: %w", err)
+	}
+	if !cp.HasDistortion {
+		return nil, fmt.Errorf("%w (%s %s)", ErrNoLensProfile, cp.Make, cp.Model)
 	}
 	return sonylens.Warp(img, cp, c.warp), nil
 }

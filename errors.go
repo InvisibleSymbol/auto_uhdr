@@ -1,8 +1,11 @@
 package arw2uhdr
 
+import "errors"
+
 // Stage identifies a pipeline step, for error attribution and CLI exit codes.
 type Stage string
 
+// The pipeline stages, in the order [Converter.Convert] runs them.
 const (
 	StageDecode Stage = "decode" // raw develop
 	StageLens   Stage = "lens"   // embedded lens correction / metadata
@@ -11,6 +14,11 @@ const (
 	StageEncode Stage = "encode" // gain map + Ultra HDR container
 	StageWrite  Stage = "write"  // writing the output file
 )
+
+// ErrNoLensProfile reports that an ARW parsed correctly but carries no embedded
+// distortion parameters, so the default [LensCorrector] has nothing to apply.
+// It is distinct from a read/parse failure, which is wrapped and returned as-is.
+var ErrNoLensProfile = errors.New("no embedded lens distortion parameters in the ARW")
 
 // StageError wraps an error with the pipeline stage that produced it. Callers can
 // use errors.As to recover the Stage (the CLI maps it to an exit code).
