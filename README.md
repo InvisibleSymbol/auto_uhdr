@@ -77,16 +77,27 @@ Key `convert` / `batch` flags:
 | `--strength` | 1.0 | multiplier on the RAW gain (raw mode); stops of boost (highlight mode) |
 | `--threshold` | 0.5 | JPEG-luma gate below which nothing is boosted |
 | `--ramp-width` | 0.35 | luma span over which the gate opens fully |
-| `--max-boost` | 3.0 | total-boost ceiling in stops |
+| `--max-boost` | 3.0 | total-boost ceiling in stops (soft shoulder) |
 | `--chroma` | 0.3 | RGB gain saturation, 0..1 (0 = neutral, 1 = full per-channel colour) |
 | `--chroma-track` | off | ramp `--chroma` with JPEG brightness (neutral midtones, full colour in highlights) |
 | `--boost-curve` | 0 | raw mode: log-shape the boost, lifting recovered mid-highlights toward the ceiling (0 = linear) |
 | `--raw-lift` | 0 | raw mode: synthetic luma lift (stops) on top of recovery, brightens unclipped mid-highlights (gated by `--threshold`) |
 | `--gainmap` | rgb | `rgb` (per-channel colour) or `single` (luminance) |
-| `--gainmap-scale` | 1 | gain-map downsample factor (raise for smaller files) |
+| `--gainmap-scale` | 1 | gain-map downsample factor per dimension (raise for smaller files) |
+| `--gainmap-quality` | 90 | gain-map JPEG quality, 1..100 |
+| `--neutralize` | off | neutralize per-channel colour inside clipped highlights (RGB gain map) |
+| `--demosaic` | ahd | LibRaw algorithm: `ahd`, `dcb`, `dht`, `vng`, `ppg`, or `linear` |
 | `--lens` | distortion+ca | `distortion+ca`, `distortion`, or `off` |
 | `--vignetting` | off | experimental brightness correction (unvalidated) |
-| `--no-register` | — | skip residual registration (debug) |
+| `--no-register` | off | skip residual registration (debug) |
+| `-v` | off | verbose progress to stderr |
+
+Per-command flags on top of those: `convert` takes `-o PATH` (default `<jpg-base>_uhdr.jpg`),
+`--skip-existing` (exit 0 without work if the output already exists), `--verify` (structurally check
+the file it just wrote) and `--json` (machine-readable result on stdout). `batch` takes `-j N`
+(parallel jobs, default 2), `-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
+`inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
+parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
 
 Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metadata · `6` render ·
 `7` encode · `8` write.
