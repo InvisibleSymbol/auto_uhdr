@@ -55,6 +55,14 @@ func RunConvert(args []string) error {
 		out = deriveOutput(jpg)
 	}
 
+	// Resolve the flags BEFORE the -skip-existing short-circuit. The other order let a typo
+	// survive whenever the output happened to exist -- precisely the batch-rerun case the flag
+	// exists for -- so `convert -skip-existing --hdr-mode nonsense photo.ARW` exited 0.
+	opts, err := cf.options()
+	if err != nil {
+		return err
+	}
+
 	if *skip {
 		if _, err := os.Stat(out); err == nil {
 			if *jsonOut {
@@ -64,11 +72,6 @@ func RunConvert(args []string) error {
 			}
 			return nil
 		}
-	}
-
-	opts, err := cf.options()
-	if err != nil {
-		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
