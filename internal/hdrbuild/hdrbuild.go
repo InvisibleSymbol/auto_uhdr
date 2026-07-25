@@ -31,6 +31,7 @@
 package hdrbuild
 
 import (
+	"errors"
 	"math"
 	"slices"
 
@@ -38,9 +39,15 @@ import (
 	"github.com/invis/arw2uhdr/internal/xmath"
 )
 
+// ErrDimMismatch is returned when the SDR and RAW images differ in size. The two
+// are indexed with a single shared offset, so a mismatch is a caller error, not
+// something to render around.
+var ErrDimMismatch = errors.New("hdrbuild: sdr and raw dimensions differ")
+
 // Mode selects the HDR-derivation strategy.
 type Mode int
 
+// The available HDR-derivation strategies; see the package doc for what each does.
 const (
 	ModeHighlight Mode = iota // JPEG-anchored highlight recovery + optional display boost (default)
 	ModeDevelop               // full RAW linear as HDR (creative)
@@ -161,10 +168,38 @@ func anchorGains(sdr, raw *imaging.Image) [3]float64 {
 	return k
 }
 
+// logEps keeps the log2 ratios away from the singularity at 0.
+const logEps = 1e-4
+
+// gainLog2 is the one place a boost is measured, and therefore the one place a bad sample can
+// enter the pipeline. It returns log2((num+logEps)/(den+logEps)) clamped to [0, maxStops], with
+// anything non-positive or non-finite mapped to 0.
+//
+// The guard has to live HERE rather than downstream: a single RAW sample below -logEps makes the
+// numerator negative and math.Log2 return NaN, and Go's builtin min/max propagate NaN, so neither
+// xmath.Clamp nor gainmap's own max-tracking can filter it back out. Measured before this guard:
+// one negative pixel in a 64x64 frame drove the gain map's MaxLog2 to NaN and left 0 of 4096
+// encoded bytes non-zero — a structurally valid Ultra HDR file with no HDR in it.
+func gainLog2(num, den, maxStops float64) float64 {
+	n, d := num+logEps, den+logEps
+	if !(n > 0) || !(d > 0) { // false for NaN as well as for <= 0
+		return 0
+	}
+	g := math.Log2(n / d)
+	if math.IsNaN(g) { // e.g. +Inf/+Inf
+		return 0
+	}
+	return xmath.Clamp(g, 0, maxStops)
+}
+
 // softShoulder maps v through a smooth compressive shoulder that asymptotes to vmax (in the log2
 // domain), so values near the ceiling compress rather than hard-clip — highlight detail survives.
+//
+// Every output pixel passes through here, so it doubles as the pipeline's last NaN gate: the
+// guard is written !(v > 0) rather than v <= 0 precisely because the latter is false for NaN and
+// would let one poisoned sample through to the gain map.
 func softShoulder(v, maxStops float64) float64 {
-	if v <= 0 {
+	if !(v > 0) { // false for NaN as well as for <= 0
 		return 0
 	}
 	lv := math.Log2(v)
@@ -189,9 +224,11 @@ func logBoostCurve(g, maxStops, b float64) float64 {
 	return maxStops * math.Log1p(b*t) / math.Log1p(b)
 }
 
-// guidedFilter runs a standard (box-window) guided filter of p with guide I.
-// Output structure follows the guide: where the guide is flat, p collapses to its window mean.
-func guidedFilter(I, p []float64, w, h, r int, eps float64) []float64 {
+// guidedFilter runs a standard (box-window) guided filter of p with guide g. Output structure
+// follows the guide: where the guide is flat, p collapses to its window mean. (He et al. name
+// the guide I and the moments mean_I / corr_Ip; those are spelled out here because Go reserves
+// leading capitals for exported identifiers.)
+func guidedFilter(g, p []float64, w, h, r int, eps float64) []float64 {
 	if r < 1 {
 		out := make([]float64, len(p))
 		copy(out, p)
@@ -199,35 +236,57 @@ func guidedFilter(I, p []float64, w, h, r int, eps float64) []float64 {
 	}
 	box := func(v []float64) []float64 { return imaging.BoxBlurF(v, w, h, r, 1) }
 	n := len(p)
-	Ip := make([]float64, n)
-	II := make([]float64, n)
+	gp := make([]float64, n)
+	gg := make([]float64, n)
 	for i := range n {
-		Ip[i] = I[i] * p[i]
-		II[i] = I[i] * I[i]
+		gp[i] = g[i] * p[i]
+		gg[i] = g[i] * g[i]
 	}
-	mI := box(I)
-	mp := box(p)
-	cIp := box(Ip)
-	cII := box(II)
+	meanG := box(g)
+	meanP := box(p)
+	corrGP := box(gp)
+	corrGG := box(gg)
 	a := make([]float64, n)
 	b := make([]float64, n)
 	for i := range n {
-		va := (cIp[i] - mI[i]*mp[i]) / (cII[i] - mI[i]*mI[i] + eps)
+		va := (corrGP[i] - meanG[i]*meanP[i]) / (corrGG[i] - meanG[i]*meanG[i] + eps)
 		a[i] = va
-		b[i] = mp[i] - va*mI[i]
+		b[i] = meanP[i] - va*meanG[i]
 	}
-	ma := box(a)
-	mb := box(b)
+	meanA := box(a)
+	meanB := box(b)
 	out := make([]float64, n)
 	for i := range n {
-		out[i] = ma[i]*I[i] + mb[i]
+		out[i] = meanA[i]*g[i] + meanB[i]
 	}
 	return out
 }
 
-// Build produces the HDR-linear image. sdrLin and rawLin must be the same dimensions
-// (rawLin already lens-corrected and registered to the JPEG grid), both scene/display-linear.
+// Build produces the HDR-linear image, panicking on input [Compute] rejects.
+//
+// It is the historical signature and is kept for callers that construct both images themselves
+// and cannot get the dimensions wrong. Anything taking images from elsewhere — in particular a
+// library caller supplying its own renderer inputs — should call [Compute] and handle the error.
 func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64) {
+	hdr, k, err := Compute(sdrLin, rawLin, o)
+	if err != nil {
+		panic(err)
+	}
+	return hdr, k
+}
+
+// Compute produces the HDR-linear image. sdrLin and rawLin must be the same dimensions
+// (rawLin already lens-corrected and registered to the JPEG grid), both scene/display-linear;
+// a mismatched pair returns [ErrDimMismatch].
+//
+// The check is not decorative. The two images share one pixel offset, so a mismatch either reads
+// out of bounds — and it does so inside an [imaging.ParallelBands] worker, where the panic used to
+// kill the process outright — or, when rawLin is the larger of the two, silently renders a
+// misaligned frame with no error at all.
+func Compute(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64, error) {
+	if sdrLin.W != rawLin.W || sdrLin.H != rawLin.H {
+		return nil, [3]float64{}, ErrDimMismatch
+	}
 	W, H := sdrLin.W, sdrLin.H
 	k := anchorGains(sdrLin, rawLin)
 	out := imaging.New(W, H)
@@ -237,7 +296,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 			v := float64(rawLin.Pix[i]) * k[i%3]
 			out.Pix[i] = float32(softShoulder(v, o.MaxBoostStops))
 		}
-		return out, k
+		return out, k, nil
 	}
 
 	if o.Mode == ModeRawBoost {
@@ -248,7 +307,10 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 		// makes this reconstruct the raw value — real detail, sharp, for free. Per-channel keeps
 		// coloured (unclipped) highlights saturated; clipped-highlight colour is cleaned by the
 		// gain map's highlight neutralization.
-		const eps = 1e-4
+		//
+		// Both ratios go through gainLog2, which is where a negative or non-finite RAW sample is
+		// stopped: past this point a NaN is invisible to every min/max in the pipeline.
+		//
 		// The ramp top is deliberately NOT clamped to 1.0: clamping made Threshold >= 1.0 collapse
 		// the smoothstep to a step and deliver FULL boost to pure white, the opposite of the dial's
 		// meaning. Strength is used as given (negatives floored at 0) — coercing 0 to 1.0 made the
@@ -263,7 +325,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 				// anchored RAW luminance; its ratio to the SDR luminance is the neutral gain.
 				lR := 0.2126*float64(rawLin.Pix[i])*k[0] + 0.7152*float64(rawLin.Pix[i+1])*k[1] + 0.0722*float64(rawLin.Pix[i+2])*k[2]
 				gate := xmath.Smoothstep(o.Threshold, rampHi, lS)
-				rgLum := xmath.Clamp(math.Log2((lR+eps)/(lS+eps)), 0, o.MaxBoostStops)
+				rgLum := gainLog2(lR, lS, o.MaxBoostStops)
 				// optionally ramp chroma with JPEG brightness so recovery concentrates in clipping.
 				cEff := chroma
 				if o.ChromaTrack {
@@ -272,7 +334,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 				for c := range 3 {
 					s := float64(sdrLin.Pix[i+c])
 					rv := float64(rawLin.Pix[i+c]) * k[c]
-					rgC := xmath.Clamp(math.Log2((rv+eps)/(s+eps)), 0, o.MaxBoostStops)
+					rgC := gainLog2(rv, s, o.MaxBoostStops)
 					rg := xmath.Lerp(rgLum, rgC, cEff) // neutral..per-channel
 					rg = logBoostCurve(rg, o.MaxBoostStops, o.BoostCurve)
 					// RAW recovery plus an optional neutral synthetic lift, both under the JPEG gate.
@@ -281,7 +343,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 				}
 			}
 		})
-		return out, k
+		return out, k, nil
 	}
 
 	// SDR luma drives the recovery gate and boost ramp.
@@ -300,12 +362,11 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 	// Default path (GuideRadiusFrac == 0) is the direct per-channel splice below.
 	var gRec []float64
 	if o.GuideRadiusFrac > 0 {
-		const eps = 1e-6
 		gRec = make([]float64, W*H)
 		for p := range W * H {
 			i := p * 3
 			rY := 0.2126*float64(rawLin.Pix[i])*k[0] + 0.7152*float64(rawLin.Pix[i+1])*k[1] + 0.0722*float64(rawLin.Pix[i+2])*k[2]
-			g := xmath.Clamp(math.Log2(math.Max(rY, eps)/math.Max(luma[p], eps)), 0, o.MaxBoostStops)
+			g := gainLog2(rY, luma[p], o.MaxBoostStops)
 			gRec[p] = g * xmath.Smoothstep(o.RecoverLo, o.RecoverHi, luma[p])
 		}
 		r := int(o.GuideRadiusFrac*float64(W) + 0.5)
@@ -349,5 +410,5 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 			}
 		}
 	})
-	return out, k
+	return out, k, nil
 }

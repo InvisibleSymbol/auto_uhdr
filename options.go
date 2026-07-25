@@ -29,6 +29,7 @@ const (
 // LensMode selects how much of the embedded Sony lens profile to apply.
 type LensMode int
 
+// The lens-correction modes; [DefaultOptions] uses LensDistortionCA.
 const (
 	LensOff          LensMode = iota // no geometric correction
 	LensDistortion                   // distortion only
@@ -38,14 +39,17 @@ const (
 // GainMapMode selects a luminance or per-channel gain map.
 type GainMapMode int
 
+// The gain-map modes. [DefaultOptions] uses GainMapRGB, so that the Chroma dial
+// (which only a per-channel map can carry) has an effect out of the box.
 const (
-	GainMapLuminance GainMapMode = iota // single-channel (default)
-	GainMapRGB                          // per-channel colour gain map
+	GainMapLuminance GainMapMode = iota // single-channel, luminance only
+	GainMapRGB                          // per-channel colour gain map (default)
 )
 
 // Demosaic selects the LibRaw demosaic algorithm for the default decoder.
 type Demosaic int
 
+// The supported LibRaw demosaic algorithms; [DefaultOptions] uses DemosaicAHD.
 const (
 	DemosaicAHD Demosaic = iota // adaptive homogeneity-directed (default)
 	DemosaicDCB

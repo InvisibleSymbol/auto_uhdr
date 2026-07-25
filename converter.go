@@ -1,7 +1,13 @@
 // Package arw2uhdr converts a Sony ARW + camera JPEG pair into an Ultra HDR
 // (JPEG_R) image: the camera JPEG stays byte-for-byte as the SDR base, the RAW
-// supplies lens-corrected highlight recovery, and a gain map makes highlights pop
-// on HDR displays while SDR viewers see the untouched JPEG.
+// drives the highlight boost, and a gain map makes highlights pop on HDR displays
+// while SDR viewers see the untouched JPEG.
+//
+// By default the RAW is lens-corrected with Sony's embedded distortion/CA profile
+// and registered onto the JPEG grid, then [HDRRaw] takes the per-pixel boost from
+// how much brighter the RAW is than the JPEG, gated by JPEG luma so highlights
+// lift while shadows stay put — clipped regions come back as real RAW detail.
+// [HDRHighlight] and [HDRDevelop] select the two alternative renditions.
 //
 // The conversion is a pipeline of four swappable stages — [RawDecoder],
 // [LensCorrector], [HDRRenderer] and [UltraHDREncoder]. [New] wires the default
@@ -60,7 +66,7 @@ func New(o Options) *Converter {
 	return &Converter{
 		Decoder:   NewLibRawDecoder(o),
 		Corrector: NewEmbeddedLensCorrector(o),
-		Renderer:  NewHighlightRenderer(o),
+		Renderer:  NewRawBoostRenderer(o),
 		Encoder:   NewGoEncoder(o),
 		Register:  o.Register,
 		Log:       o.logger(),

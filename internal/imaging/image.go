@@ -136,7 +136,7 @@ func LoadImage(path string) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // read-only: nothing to flush, nothing to report
 	src, _, err := image.Decode(f)
 	if err != nil {
 		return nil, err
@@ -175,6 +175,12 @@ func (im *Image) SavePNG8(path string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return png.Encode(f, out)
+	// Close is part of the write on this path — a deferred, discarded Close can drop
+	// an ENOSPC/EIO that only surfaces at flush time and report a truncated file as a
+	// success. Report whichever failure happened first.
+	if err := png.Encode(f, out); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
