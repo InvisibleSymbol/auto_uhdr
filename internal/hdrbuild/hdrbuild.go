@@ -1,18 +1,33 @@
 // Package hdrbuild constructs the HDR-linear rendition used to compute the gain map.
 //
-// The governing rule (set with the user after iterating on real files): RAW content is spliced in
-// ONLY where the SDR is clipped/near-clipped — that is where the JPEG has no valid data and any
-// recovered detail is a win. Everywhere else the JPEG already has valid data, so the HDR is just
-// the SDR times a tone-dependent display boost; no RAW blending there (blending RAW into bright
-// but unclipped areas smears partial-clip mottling over clean JPEG content).
+// Three modes are available; [ModeRawBoost] is what the CLI ships as its default.
+//
+// # ModeRawBoost
+//
+// Gate from the JPEG, magnitude from the RAW. The per-pixel boost is the measured log2 ratio of
+// the (anchored) RAW to the JPEG, masked by a smoothstep on JPEG luma so shadows stay put. In
+// clipped regions the flat-white JPEG makes this reconstruct the RAW value, so real detail comes
+// back for free. Here Strength is a MULTIPLIER on that measured ratio, not a count of stops:
+// Strength 0 means no boost at all, and 1.0 means "exactly what the RAW says".
+//
+// # ModeHighlight
+//
+// RAW content is spliced in ONLY where the SDR is clipped/near-clipped — that is where the JPEG
+// has no valid data and any recovered detail is a win. Everywhere else the JPEG already has valid
+// data, so the HDR is just the SDR times a tone-dependent display boost; no RAW blending there
+// (blending RAW into bright but unclipped areas smears partial-clip mottling over clean JPEG
+// content).
 //
 //   - Recovery gate: RecoverLo..RecoverHi sits at the SDR clip point (~0.90..0.985 luma).
 //   - Display boost: dials Threshold (how far down the tonal range it reaches; lower = more of
-//     the image) and Strength (stops of lift). It tapers out through the recovery range so it
-//     never pushes recovered highlights into the ceiling.
-//   - A soft shoulder near the max-boost ceiling compresses instead of hard-clipping.
+//     the image) and Strength (here genuinely stops of lift at the plateau).
+//   - Strength 0 = pure recovery, with no display boost on top.
 //
-// Strength 0 = pure recovery.
+// # ModeDevelop
+//
+// The anchored RAW linear image is used directly as the HDR rendition (creative).
+//
+// In every mode a soft shoulder near the max-boost ceiling compresses instead of hard-clipping.
 package hdrbuild
 
 import (
@@ -48,10 +63,18 @@ type Options struct {
 	//
 	// The ramp is FIXED-WIDTH so the threshold dial is responsive: lowering it slides the whole
 	// ramp down and brings midtones to FULL strength (a threshold→white ramp would merely stretch,
-	// giving midtones only a sliver of boost and making the dial look inert).
+	// giving midtones only a sliver of boost and making the dial look inert). The ramp top is NOT
+	// clamped to 1.0: a Threshold at or above 1.0 therefore boosts nothing, which is what a caller
+	// dialling the threshold up to disable the effect expects.
 	Threshold float64 // SDR luma where the boost ramp begins; lower reaches more of the image (default 0.3)
-	RampWidth float64 // luma span over which the boost reaches full strength (default 0.35)
-	Strength  float64 // display boost in stops at the plateau (default 1.5; 0 = pure recovery)
+	// RampWidth is the luma span over which the boost reaches full strength (default 0.35).
+	// A value <= 0 is a hard step at Threshold, not an error and not silently defaulted.
+	RampWidth float64
+	// Strength scales the boost. Its unit depends on Mode: in ModeHighlight it is display boost in
+	// STOPS at the plateau (default 1.5), while in ModeRawBoost it is a dimensionless MULTIPLIER on
+	// the measured RAW/JPEG ratio (default 1.0). 0 is honoured in both — it means no boost — and
+	// negative values are treated as 0 rather than being silently replaced by a default.
+	Strength float64
 
 	// GuideRadiusFrac optionally smooths the recovery gain with an SDR-guided filter (fraction of
 	// image width). Default 0 (off): with the clip-gated recovery it is unnecessary and it can
@@ -226,15 +249,12 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 		// coloured (unclipped) highlights saturated; clipped-highlight colour is cleaned by the
 		// gain map's highlight neutralization.
 		const eps = 1e-4
-		rw := o.RampWidth
-		if rw <= 0 {
-			rw = 0.35
-		}
-		rampHi := math.Min(o.Threshold+rw, 1.0)
-		strength := o.Strength
-		if strength <= 0 {
-			strength = 1.0
-		}
+		// The ramp top is deliberately NOT clamped to 1.0: clamping made Threshold >= 1.0 collapse
+		// the smoothstep to a step and deliver FULL boost to pure white, the opposite of the dial's
+		// meaning. Strength is used as given (negatives floored at 0) — coercing 0 to 1.0 made the
+		// knob non-monotone at exactly the value documented as "no boost".
+		rampHi := o.Threshold + o.RampWidth
+		strength := math.Max(o.Strength, 0)
 		chroma := xmath.Clamp01(o.ChromaStrength)
 		imaging.ParallelRows(H, func(py0, py1 int) {
 			for p := py0 * W; p < py1*W; p++ {
@@ -296,11 +316,9 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 		gRec = guidedFilter(luma, gRec, W, H, r, ge)
 	}
 
-	rampW := o.RampWidth
-	if rampW <= 0 {
-		rampW = 0.35
-	}
-	rampHi := math.Min(o.Threshold+rampW, 1.0)
+	// As in ModeRawBoost: fixed-width ramp, top not clamped to 1.0, Strength honoured as given.
+	rampHi := o.Threshold + o.RampWidth
+	strength := math.Max(o.Strength, 0)
 	imaging.ParallelRows(H, func(py0, py1 int) {
 		for p := py0 * W; p < py1*W; p++ {
 			i := p * 3
@@ -308,7 +326,7 @@ func Build(sdrLin, rawLin *imaging.Image, o Options) (*imaging.Image, [3]float64
 			// strength. Never decreases with luminance, so no gain valley (= no gray outline).
 			yb := lumaBoost[p]
 			liftW := xmath.Smoothstep(o.Threshold, rampHi, yb)
-			boost := math.Exp2(o.Strength * liftW)
+			boost := math.Exp2(strength * liftW)
 
 			if gRec != nil {
 				// guided luminance-gain path (expert knob)

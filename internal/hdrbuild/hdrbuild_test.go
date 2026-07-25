@@ -94,6 +94,117 @@ func TestRawBoostGatesShadowsLiftsHighlights(t *testing.T) {
 	}
 }
 
+// rawBoostScene builds a scene with a stable midtone anchor (raw==sdr there, so k≈1) plus one
+// clipped highlight where the RAW retains headroom. A uniform image is useless for testing
+// ModeRawBoost: every pixel lands inside anchorGains' 0.12..0.90 window, so k absorbs the whole
+// ratio and the measured boost is always zero.
+func rawBoostScene() (sdr, raw *imaging.Image, clipped int) {
+	const W, H = 8, 6
+	sdr, raw = imaging.New(W, H), imaging.New(W, H)
+	set := func(im *imaging.Image, x, y int, v float32) {
+		i := (y*W + x) * 3
+		im.Pix[i], im.Pix[i+1], im.Pix[i+2] = v, v, v
+	}
+	for y := range H {
+		for x := range W {
+			set(sdr, x, y, 0.4)
+			set(raw, x, y, 0.4)
+		}
+	}
+	set(sdr, 0, 0, 0.95) // clipped in the JPEG
+	set(raw, 0, 0, 2.0)  // RAW still has detail here
+	return sdr, raw, 0
+}
+
+// boostStops reports the realised boost at pixel index p, in stops.
+func boostStops(hdr, sdr *imaging.Image, p int) float64 {
+	return math.Log2(float64(hdr.Pix[p*3]) / float64(sdr.Pix[p*3]))
+}
+
+// TestRawBoostStrengthIsMonotone pins the regression where Strength <= 0 was silently coerced to
+// 1.0, making the knob non-monotone at exactly the value documented as "no boost": 0 produced MORE
+// boost than 0.5.
+func TestRawBoostStrengthIsMonotone(t *testing.T) {
+	sdr, raw, clipped := rawBoostScene()
+	o := DefaultOptions()
+	o.Mode = ModeRawBoost
+	o.Threshold = 0.5
+
+	var prev float64 = -1
+	for _, s := range []float64{0, 0.1, 0.25, 0.5, 1.0} {
+		o.Strength = s
+		hdr, _ := Build(sdr, raw, o)
+		got := boostStops(hdr, sdr, clipped)
+		if got < prev-1e-9 {
+			t.Errorf("strength %.2f gave %.4f stops, less than the %.4f at the previous step", s, got, prev)
+		}
+		if s == 0 && math.Abs(got) > 1e-6 {
+			t.Errorf("strength 0 must mean no boost, got %.4f stops", got)
+		}
+		prev = got
+	}
+}
+
+// TestRawBoostNegativeStrengthIsZeroNotDefault guards the other half of the same bug: a negative
+// value must floor at "no boost", never fall back to the default multiplier.
+func TestRawBoostNegativeStrengthIsZeroNotDefault(t *testing.T) {
+	sdr, raw, clipped := rawBoostScene()
+	o := DefaultOptions()
+	o.Mode = ModeRawBoost
+	o.Threshold = 0.5
+	o.Strength = -1
+	hdr, _ := Build(sdr, raw, o)
+	if got := boostStops(hdr, sdr, clipped); math.Abs(got) > 1e-6 {
+		t.Errorf("negative strength boosted by %.4f stops; want 0", got)
+	}
+}
+
+// TestZeroRampWidthIsAHardStepNotADefault guards against RampWidth <= 0 being silently replaced by
+// 0.35. With a hard step at Threshold, a pixel just below it gets nothing and one just above gets
+// everything.
+func TestZeroRampWidthIsAHardStepNotADefault(t *testing.T) {
+	o := DefaultOptions()
+	o.Strength = 2
+	o.Threshold = 0.5
+	o.RampWidth = 0
+
+	below, rb := pair(0.45)
+	hdrBelow, _ := Build(below, rb, o)
+	if d := hdrBelow.Pix[0] - below.Pix[0]; math.Abs(float64(d)) > 1e-3 {
+		t.Errorf("hard step boosted below the threshold: %.4f -> %.4f", below.Pix[0], hdrBelow.Pix[0])
+	}
+	above, ra := pair(0.55)
+	hdrAbove, _ := Build(above, ra, o)
+	if got := boostStops(hdrAbove, above, 0); math.Abs(got-2) > 1e-3 {
+		t.Errorf("hard step above the threshold gave %.4f stops, want the full 2", got)
+	}
+	// 0.35 would have ramped rather than stepped, leaving 0.55 well short of full strength.
+	o.RampWidth = 0.35
+	ramped, _ := Build(above, ra, o)
+	if boostStops(ramped, above, 0) >= 2-1e-3 {
+		t.Error("RampWidth 0 and 0.35 behave identically; the zero case is being defaulted away")
+	}
+}
+
+// TestThresholdAtOrAboveWhiteDisablesBoost pins the regression where clamping the ramp top to 1.0
+// collapsed the smoothstep into a step, so a threshold of exactly 1.0 delivered FULL boost to pure
+// white — the opposite of what raising the dial should do.
+func TestThresholdAtOrAboveWhiteDisablesBoost(t *testing.T) {
+	white, rawWhite := pair(1.0)
+	for _, mode := range []Mode{ModeHighlight, ModeRawBoost} {
+		for _, th := range []float64{1.0, 1.5} {
+			o := DefaultOptions()
+			o.Mode = mode
+			o.Strength = 2
+			o.Threshold = th
+			hdr, _ := Build(white, rawWhite, o)
+			if got := boostStops(hdr, white, 0); math.Abs(got) > 1e-6 {
+				t.Errorf("mode %d threshold %.1f boosted white by %.4f stops; want 0", mode, th, got)
+			}
+		}
+	}
+}
+
 func TestStrengthZeroIsTameInMidtones(t *testing.T) {
 	sdr, raw := pair(0.6) // an upper-midtone, below the recovery gate
 	o := DefaultOptions()

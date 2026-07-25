@@ -85,10 +85,18 @@ type Options struct {
 	Register   bool // residual registration of the RAW to the JPEG grid
 
 	// HDR rendition
-	Mode      HDRMode
-	Strength  float64 // display boost in stops at the plateau (0 = pure recovery)
-	Threshold float64 // SDR luma where the boost ramp begins (lower reaches more of the image)
-	RampWidth float64 // luma span over which the boost reaches full strength
+	Mode HDRMode
+	// Strength scales the boost, and its UNIT DEPENDS ON MODE. In HDRRaw (the default) it is a
+	// dimensionless multiplier on the measured RAW/JPEG ratio — 1.0 means "exactly what the RAW
+	// says", 2.0 doubles it in the log domain. In HDRHighlight it is genuinely stops of display
+	// boost at the plateau. In both, 0 means no boost; negatives are floored at 0.
+	Strength float64
+	// Threshold is the SDR luma where the boost ramp begins (lower reaches more of the image).
+	// At or above 1.0 nothing is boosted, including pure white.
+	Threshold float64
+	// RampWidth is the luma span over which the boost reaches full strength. 0 is a hard step at
+	// Threshold rather than an error.
+	RampWidth float64
 	MaxBoost  float64 // ceiling on total boost, in stops (soft shoulder)
 	// Chroma (raw mode) dials the RGB gain-map saturation in [0,1]: 0 = neutral boost that keeps
 	// the JPEG's exact colour (RGB map ≡ single-channel), 1 = full per-channel recovery. ~0.3 adds
