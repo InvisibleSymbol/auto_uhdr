@@ -151,6 +151,41 @@ func TestParallelBandsRunsEveryIndexExactlyOnce(t *testing.T) {
 	}
 }
 
+// TestSavePNG8RoundTripsAndReportsWriteFailures covers the file I/O pair, which had no test at
+// all: SavePNG8 used to `defer f.Close()` and discard the result, so a flush failure at close
+// time was reported to the caller as a successful save.
+func TestSavePNG8RoundTripsAndReportsWriteFailures(t *testing.T) {
+	path := t.TempDir() + "/out.png"
+	im := New(3, 2)
+	for y := range im.H {
+		for x := range im.W {
+			im.Set(x, y, float32(x)/2, float32(y), 0.5)
+		}
+	}
+	if err := im.SavePNG8(path); err != nil {
+		t.Fatalf("SavePNG8: %v", err)
+	}
+	back, err := LoadImage(path)
+	if err != nil {
+		t.Fatalf("LoadImage: %v", err)
+	}
+	if back.W != im.W || back.H != im.H {
+		t.Fatalf("round trip changed dims: %dx%d, want %dx%d", back.W, back.H, im.W, im.H)
+	}
+	for i := range im.Pix {
+		if math.Abs(float64(im.Pix[i]-back.Pix[i])) > 1.0/255 { // 8-bit quantisation
+			t.Errorf("pixel %d: wrote %v, read back %v", i, im.Pix[i], back.Pix[i])
+		}
+	}
+	// An unwritable destination must surface as an error, not a silent no-op.
+	if err := im.SavePNG8(t.TempDir() + "/no/such/dir/out.png"); err == nil {
+		t.Error("SavePNG8 to a nonexistent directory returned no error")
+	}
+	if _, err := LoadImage(t.TempDir() + "/missing.png"); err == nil {
+		t.Error("LoadImage of a missing file returned no error")
+	}
+}
+
 func BenchmarkBoxBlur(b *testing.B) {
 	w, h := 512, 512
 	src := make([]float64, w*h)

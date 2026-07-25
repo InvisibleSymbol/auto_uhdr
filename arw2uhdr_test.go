@@ -55,7 +55,11 @@ func writeTinyJPEG(t *testing.T, path string, w, h int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 92}); err != nil {
 		t.Fatal(err)
 	}

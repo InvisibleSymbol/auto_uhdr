@@ -47,6 +47,7 @@ var ErrDimMismatch = errors.New("hdrbuild: sdr and raw dimensions differ")
 // Mode selects the HDR-derivation strategy.
 type Mode int
 
+// The available HDR-derivation strategies; see the package doc for what each does.
 const (
 	ModeHighlight Mode = iota // JPEG-anchored highlight recovery + optional display boost (default)
 	ModeDevelop               // full RAW linear as HDR (creative)
@@ -223,9 +224,11 @@ func logBoostCurve(g, maxStops, b float64) float64 {
 	return maxStops * math.Log1p(b*t) / math.Log1p(b)
 }
 
-// guidedFilter runs a standard (box-window) guided filter of p with guide I.
-// Output structure follows the guide: where the guide is flat, p collapses to its window mean.
-func guidedFilter(I, p []float64, w, h, r int, eps float64) []float64 {
+// guidedFilter runs a standard (box-window) guided filter of p with guide g. Output structure
+// follows the guide: where the guide is flat, p collapses to its window mean. (He et al. name
+// the guide I and the moments mean_I / corr_Ip; those are spelled out here because Go reserves
+// leading capitals for exported identifiers.)
+func guidedFilter(g, p []float64, w, h, r int, eps float64) []float64 {
 	if r < 1 {
 		out := make([]float64, len(p))
 		copy(out, p)
@@ -233,28 +236,28 @@ func guidedFilter(I, p []float64, w, h, r int, eps float64) []float64 {
 	}
 	box := func(v []float64) []float64 { return imaging.BoxBlurF(v, w, h, r, 1) }
 	n := len(p)
-	Ip := make([]float64, n)
-	II := make([]float64, n)
+	gp := make([]float64, n)
+	gg := make([]float64, n)
 	for i := range n {
-		Ip[i] = I[i] * p[i]
-		II[i] = I[i] * I[i]
+		gp[i] = g[i] * p[i]
+		gg[i] = g[i] * g[i]
 	}
-	mI := box(I)
-	mp := box(p)
-	cIp := box(Ip)
-	cII := box(II)
+	meanG := box(g)
+	meanP := box(p)
+	corrGP := box(gp)
+	corrGG := box(gg)
 	a := make([]float64, n)
 	b := make([]float64, n)
 	for i := range n {
-		va := (cIp[i] - mI[i]*mp[i]) / (cII[i] - mI[i]*mI[i] + eps)
+		va := (corrGP[i] - meanG[i]*meanP[i]) / (corrGG[i] - meanG[i]*meanG[i] + eps)
 		a[i] = va
-		b[i] = mp[i] - va*mI[i]
+		b[i] = meanP[i] - va*meanG[i]
 	}
-	ma := box(a)
-	mb := box(b)
+	meanA := box(a)
+	meanB := box(b)
 	out := make([]float64, n)
 	for i := range n {
-		out[i] = ma[i]*I[i] + mb[i]
+		out[i] = meanA[i]*g[i] + meanB[i]
 	}
 	return out
 }
