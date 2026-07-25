@@ -141,7 +141,7 @@ func TestReadIFDRejectsOverDeclaredEntryCount(t *testing.T) {
 	b := make([]byte, 64)
 	binary.LittleEndian.PutUint16(b[8:], 65535) // IFD at offset 8 claims 65535 entries
 	tf := &tiff{b: b, bo: binary.LittleEndian}
-	m, _, err := tf.readIFD(8)
+	m, err := tf.readIFD(8)
 	if err == nil {
 		t.Fatalf("readIFD accepted 65535 entries in a %d-byte file, returned %d entries", len(b), len(m))
 	}
@@ -150,7 +150,7 @@ func TestReadIFDRejectsOverDeclaredEntryCount(t *testing.T) {
 	}
 	// A count that does fit is still accepted.
 	binary.LittleEndian.PutUint16(b[8:], 2)
-	if _, _, err := tf.readIFD(8); err != nil {
+	if _, err := tf.readIFD(8); err != nil {
 		t.Errorf("readIFD rejected a well-formed 2-entry IFD: %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestIFDCapsHaveHeadroomForRealFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("u32: %v", err)
 	}
-	ifd0, _, err := tf.readIFD(int(ifd0Off))
+	ifd0, err := tf.readIFD(int(ifd0Off))
 	if err != nil {
 		t.Fatalf("readIFD: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestIFDCapsHaveHeadroomForRealFiles(t *testing.T) {
 		t.Errorf("real file declares %d sub-IFDs, over the cap of %d", len(offs), maxSubIFDs)
 	}
 	for _, o := range offs {
-		sub, _, err := tf.readIFD(int(o))
+		sub, err := tf.readIFD(int(o))
 		if err != nil {
 			t.Fatalf("sub-IFD at %d: %v", o, err)
 		}
