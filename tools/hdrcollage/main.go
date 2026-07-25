@@ -90,7 +90,7 @@ func blit(dst, src *imaging.Image, x0, y0 int) {
 	}
 }
 
-func jpegBytes(im *imaging.Image, q int) []byte {
+func jpegBytes(im *imaging.Image, q int) ([]byte, error) {
 	out := image.NewRGBA(image.Rect(0, 0, im.W, im.H))
 	clamp := func(v float32) uint8 {
 		if v <= 0 {
@@ -108,8 +108,10 @@ func jpegBytes(im *imaging.Image, q int) []byte {
 		out.Pix[p*4+3] = 255
 	}
 	var buf bytes.Buffer
-	jpeg.Encode(&buf, out, &jpeg.Options{Quality: q})
-	return buf.Bytes()
+	if err := jpeg.Encode(&buf, out, &jpeg.Options{Quality: q}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func main() {
@@ -169,7 +171,8 @@ func main() {
 	gmOpt := toolopts.GainMap(shipped)
 	gm, meta, err := gainmap.Compute(sdrGrid, hdrGrid, gmOpt)
 	must(err, "gainmap")
-	base := jpegBytes(baseDisp, 92)
+	base, err := jpegBytes(baseDisp, 92)
+	must(err, "jpeg")
 	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(shipped))
 	must(err, "encode")
 	must(os.WriteFile(outPath, uhdr, 0644), "write")

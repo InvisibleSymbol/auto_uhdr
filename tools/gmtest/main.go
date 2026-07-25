@@ -12,6 +12,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
@@ -80,7 +82,9 @@ func main() {
 	}
 
 	if *sweep != "" {
-		for _, s := range parseFloats(*sweep) {
+		vals, err := parseFloats(*sweep)
+		must(err, "sweep")
+		for _, s := range vals {
 			hdr, _ := hdrbuild.Build(sdrLin, rawAligned, buildOpts(s))
 			gm, m, err := gainmap.Compute(sdrLin, hdr, gmOpts(shipped, false))
 			must(err, "gm")
@@ -90,7 +94,9 @@ func main() {
 		return
 	}
 	if *tsweep != "" {
-		for _, t := range parseFloats(*tsweep) {
+		vals, err := parseFloats(*tsweep)
+		must(err, "tsweep")
+		for _, t := range vals {
 			b := buildOpts(*strength)
 			b.Threshold = t
 			hdr, _ := hdrbuild.Build(sdrLin, rawAligned, b)
@@ -138,14 +144,20 @@ func main() {
 	writeUHDR(true, "rgb")
 }
 
-func parseFloats(spec string) []float64 {
-	var out []float64
-	for _, tok := range splitCommas(spec) {
-		var v float64
-		fmt.Sscanf(tok, "%g", &v)
+// parseFloats reads a comma-separated sweep spec. A token that is not a number is
+// an error: silently sweeping it as 0 would render a strength-0 (or threshold-0)
+// frame that looks like a legitimate result.
+func parseFloats(spec string) ([]float64, error) {
+	toks := splitCommas(spec)
+	out := make([]float64, 0, len(toks))
+	for _, tok := range toks {
+		v, err := strconv.ParseFloat(strings.TrimSpace(tok), 64)
+		if err != nil {
+			return nil, fmt.Errorf("%q in %q is not a number", tok, spec)
+		}
 		out = append(out, v)
 	}
-	return out
+	return out, nil
 }
 
 // coverage: percent of gain-map pixels encoding more than ~0.1 stop of boost.
