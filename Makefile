@@ -3,7 +3,7 @@ BIN     := bin/arw2uhdr
 GO      ?= go
 export CGO_ENABLED=1
 
-.PHONY: all build tools test vet fmt check clean deps
+.PHONY: all build tools test vet fmt lint check clean deps
 
 all: build
 
@@ -28,8 +28,14 @@ vet:
 	$(GO) vet ./...
 	@gofmt -l . | (! grep .) || (echo "gofmt needed on the files above" && false)
 
+# The linter set configured in .golangci.yml (needs golangci-lint v2).
+lint:
+	@command -v golangci-lint >/dev/null 2>&1 || \
+		(echo "golangci-lint not found: https://github.com/golangci/golangci-lint/releases" && false)
+	golangci-lint run ./...
+
 # Everything CI enforces.
-check: vet test
+check: vet lint test
 
 deps:
 	@echo "Debian/Ubuntu: sudo apt install libraw-dev pkg-config"

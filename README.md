@@ -36,9 +36,17 @@ Requires Go ≥ 1.24 and LibRaw headers (`apt install libraw-dev` / `brew instal
 ```
 make            # builds bin/arw2uhdr
 make tools      # builds the dev/debug tools under tools/
-make test       # unit tests (sample-based tests skip if samples are absent)
-make check      # gofmt + vet + test
+make test       # unit tests (two ARW-parser tests need sample files — see below)
+make lint       # golangci-lint run ./... (config in .golangci.yml; needs golangci-lint v2)
+make check      # gofmt + vet + lint + test
 ```
+
+Everything runs without sample files except two `internal/sonylens` tests,
+`TestReadARW_DSC01617` and `TestReadARW_Orientation`, which check the ARW metadata parser against
+real camera files. They look for a `samples/` directory **beside the repository** — `../samples`
+relative to the repo root — holding `DSC01617.ARW`, `DSC01063.ARW`, `DSC01885.ARW` and
+`DSC02028.ARW`. Put the files anywhere else and those two tests skip, silently and successfully, so
+`make test` staying green is not by itself evidence that the parser was exercised.
 
 ## Usage
 
@@ -73,25 +81,45 @@ Key `convert` / `batch` flags:
 | flag | default | meaning |
 |---|---|---|
 | `--hdr-mode` | raw | `raw` (RAW-driven, JPEG-gated), `highlight` (synthetic boost), or `develop` |
-| `--strength` | 1.0 | multiplier on the RAW gain (raw mode); stops of boost (highlight mode) |
-| `--threshold` | 0.5 | JPEG-luma gate below which nothing is boosted |
-| `--ramp-width` | 0.35 | luma span over which the gate opens fully |
-| `--max-boost` | 3.0 | total-boost ceiling in stops |
+| `--strength` | 1.0 | raw mode: a dimensionless multiplier on the *measured* RAW/JPEG ratio — 1.0 is exactly what the RAW says, 2.0 doubles it in the log domain, so its effect depends on the scene. Highlight mode: stops of display boost at the plateau. `0` means no boost in either mode, and negatives are floored at 0 |
+| `--threshold` | 0.5 | JPEG-luma where the boost ramp begins (lower reaches more of the image). At or above `1.0` nothing is boosted, including pure white |
+| `--ramp-width` | 0.35 | luma span over which the boost reaches full strength. `0` is a hard step at `--threshold`, not an error |
+| `--max-boost` | 3.0 | total-boost ceiling in stops (soft shoulder) |
 | `--chroma` | 0.3 | RGB gain saturation, 0..1 (0 = neutral, 1 = full per-channel colour) |
 | `--chroma-track` | off | ramp `--chroma` with JPEG brightness (neutral midtones, full colour in highlights) |
 | `--boost-curve` | 0 | raw mode: log-shape the boost, lifting recovered mid-highlights toward the ceiling (0 = linear) |
 | `--raw-lift` | 0 | raw mode: synthetic luma lift (stops) on top of recovery, brightens unclipped mid-highlights (gated by `--threshold`) |
 | `--gainmap` | rgb | `rgb` (per-channel colour) or `single` (luminance) |
-| `--gainmap-scale` | 1 | gain-map downsample factor (raise for smaller files) |
+| `--gainmap-scale` | 1 | gain-map downsample factor per dimension (raise for smaller files) |
+| `--gainmap-quality` | 90 | gain-map JPEG quality, 1..100 |
+| `--neutralize` | off | neutralize per-channel colour inside clipped highlights (RGB gain map) |
+| `--demosaic` | ahd | LibRaw algorithm: `ahd`, `dcb`, `dht`, `vng`, `ppg`, or `linear` |
 | `--lens` | distortion+ca | `distortion+ca`, `distortion`, or `off` |
 | `--vignetting` | off | experimental brightness correction (unvalidated) |
-| `--no-register` | — | skip residual registration (debug) |
+| `--no-register` | off | skip residual registration (debug) |
+| `-v` | off | verbose progress to stderr |
+
+Per-command flags on top of those: `convert` takes `-o PATH` (default `<jpg-base>_uhdr.jpg`),
+`--skip-existing` (exit 0 without work if the output already exists), `--verify` (structurally check
+the file it just wrote) and `--json` (machine-readable result on stdout). `batch` takes `-j N`
+(parallel jobs, default 2), `-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
+`inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
+parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
+
+Every numeric flag is range-checked: a value outside its accepted range exits `2` (usage) with a
+message naming the flag, rather than being silently clamped downstream or coerced back to the
+default.
 
 Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metadata · `6` render ·
 `7` encode · `8` write.
 
+`batch` prints a summary counting converted, skipped and failed pairs separately, and propagates the
+per-pair exit code: it exits with the same code a single `convert` would have returned for the
+failure, so a missing JPEG and a full disk are distinguishable to a calling script.
+
 `batch` uses ~1.5 GB RAM per job at 20 MP (scale `-j` accordingly) and runs ~10 s per image on a
-modern multi-core machine. `scripts/batch.sh` is a POSIX-shell equivalent.
+modern multi-core machine. `scripts/batch.sh` is a bash equivalent (bash + GNU
+find/sort/xargs; not POSIX sh).
 
 ## Library
 
@@ -134,7 +162,9 @@ res, err := conv.Convert(ctx, in)
 ```
 
 The default implementations are exported constructors (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`,
-`NewHighlightRenderer`, `NewGoEncoder`), so a custom stage can wrap and delegate to them.
+`NewRawBoostRenderer`, `NewGoEncoder`), so a custom stage can wrap and delegate to them.
+(`NewHighlightRenderer` is kept as a deprecated alias for `NewRawBoostRenderer`: it never built the
+`highlight` mode — use `--hdr-mode highlight`, or `Options.Mode = HDRHighlight`, for that.)
 
 ## Repository layout
 
@@ -168,5 +198,5 @@ docs/                research notes and design
 
 ## CI
 
-`ci/github-actions-ci.yml` runs gofmt / vet / `test -race` / build with LibRaw installed. Move it to
-`.github/workflows/ci.yml` to activate.
+`ci/github-actions-ci.yml` runs gofmt / vet / golangci-lint / `test -race` / build with LibRaw
+installed. Move it to `.github/workflows/ci.yml` to activate.

@@ -62,13 +62,22 @@ plus a new default rendering and two correctness fixes to the highlight path.
 - Redesigned subcommand CLI: `convert`, `verify`, `inspect`, `batch`, `version`.
   `inspect` folds in the former `arwmeta` debug tool; `batch` is a native
   worker-pool replacement for the shell script (the script remains for
-  POSIX-only environments).
+  shell-orchestrated workflows; it needs bash and GNU find/xargs).
+- `extract-gainmap`: pulls the appended gain-map image back out of an Ultra HDR
+  file, to `<input>_gainmap.jpg` or `-o`. The map is stored in the base image's
+  sensor orientation, so it is rotated to match the base's EXIF orientation and a
+  portrait map comes out upright. Its values are log-encoded gains and render
+  nearly black as-is; `--lift` gamma-brightens it (not colorimetric) and writes a
+  PNG for eyeballing what the map actually covers.
 - Optional vignetting correction (parsed from the ARW profile; default off
   pending on-device validation of the scale factor).
 - Substantially expanded test suite (imaging, color, spline/warp, gainmap
   multichannel round-trip, Ultra HDR container offsets, stage-error mapping)
   plus benchmarks and a sample-gated end-to-end golden test.
 - Project hygiene: CI workflow, `.golangci.yml`, `.editorconfig`, this changelog.
+  The lint config is now actually enforced: `make lint` runs it, `make check`
+  includes it, and CI gained a `golangci-lint` step. It had been configured but
+  wired into neither, so it read as coverage that was not there.
 
 ### Changed
 - Debug/dev commands moved from `cmd/` to `tools/`.
