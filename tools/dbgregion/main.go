@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/imaging"
@@ -23,10 +24,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: dbgregion <arw> <jpg> <cx> <cy> <w> <h> <outPrefix>")
 		os.Exit(2)
 	}
-	cx, _ := strconv.Atoi(a[3])
-	cy, _ := strconv.Atoi(a[4])
-	cw, _ := strconv.Atoi(a[5])
-	ch, _ := strconv.Atoi(a[6])
+	reg, err := parseRegion(a[3], a[4], a[5], a[6])
+	must(err)
+	cx, cy, cw, ch := reg.x, reg.y, reg.w, reg.h
 	prefix := a[7]
 
 	o := raw.DefaultOpts()
@@ -39,6 +39,7 @@ func main() {
 	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
 	jpg, err := imaging.LoadImage(a[2])
 	must(err)
+	must(reg.check(jpg.W, jpg.H))
 	sdrLin := imaging.New(jpg.W, jpg.H)
 	for i := range jpg.Pix {
 		sdrLin.Pix[i] = color.SRGBDecode(jpg.Pix[i])
@@ -118,6 +119,43 @@ func main() {
 	fmt.Println("wrote crops:", prefix+"_{sdr,rawk,rawk_dim}.png")
 }
 
+// region is the rectangle to dump, in JPEG pixels: its top-left corner and size.
+type region struct{ x, y, w, h int }
+
+// parseRegion reads the four positional coordinates. Every one of them must be an
+// integer: silently defaulting an unparseable coordinate to 0 dumps statistics for
+// a different part of the frame than the one asked about.
+func parseRegion(cx, cy, w, h string) (region, error) {
+	var r region
+	for _, f := range []struct {
+		name string
+		s    string
+		dst  *int
+	}{{"cx", cx, &r.x}, {"cy", cy, &r.y}, {"w", w, &r.w}, {"h", h, &r.h}} {
+		v, err := strconv.Atoi(strings.TrimSpace(f.s))
+		if err != nil {
+			return region{}, fmt.Errorf("%s: %q is not an integer", f.name, f.s)
+		}
+		*f.dst = v
+	}
+	if r.w <= 0 || r.h <= 0 {
+		return region{}, fmt.Errorf("region %dx%d is empty (w and h must be positive)", r.w, r.h)
+	}
+	if r.x < 0 || r.y < 0 {
+		return region{}, fmt.Errorf("region origin %d,%d is negative", r.x, r.y)
+	}
+	return r, nil
+}
+
+// check reports whether the region lies inside a w×h image; without it an
+// oversized region reads past the pixel slice and panics part-way through a run.
+func (r region) check(imgW, imgH int) error {
+	if r.x+r.w > imgW || r.y+r.h > imgH {
+		return fmt.Errorf("region %d,%d %dx%d does not fit in the %dx%d image", r.x, r.y, r.w, r.h, imgW, imgH)
+	}
+	return nil
+}
+
 func anchor(sdr, raw *imaging.Image) [3]float64 {
 	W, H := sdr.W, sdr.H
 	step := int(math.Sqrt(float64(W*H)/400000.0)) + 1
@@ -140,6 +178,10 @@ func anchor(sdr, raw *imaging.Image) [3]float64 {
 	}
 	var k [3]float64
 	for c := 0; c < 3; c++ {
+		if len(ratios[c]) == 0 {
+			k[c] = 1 // no usable midtones (all-dark or all-clipped frame): no anchoring
+			continue
+		}
 		sort.Float64s(ratios[c])
 		k[c] = ratios[c][len(ratios[c])/2]
 	}
