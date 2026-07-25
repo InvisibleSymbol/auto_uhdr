@@ -1,5 +1,12 @@
-// Command gaincompare renders the RGB gain map for three highlight-colour
-// settings side by side: neutralize ON, neutralize OFF, and preserve-chroma.
+// Command gaincompare sweeps the chroma dial and renders the resulting RGB gain
+// map three times side by side, so the colour of the recovered highlights can be
+// compared on one pair. Left is --chroma 0.3, the shipped default; middle is a
+// flat --chroma 1.0; right is --chroma 1.0 with chroma tracking on.
+//
+// Everything else is the shipped configuration (arw2uhdr.DefaultOptions), except
+// that the map is always computed full-resolution and per-channel so the three
+// panels show the true per-channel detail, and highlight neutralization is off in
+// all three so it cannot mask the dial being compared.
 //
 // usage: gaincompare <in.ARW> <in.JPG> <out.png>
 package main
@@ -8,6 +15,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
@@ -15,6 +23,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
+	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
@@ -23,10 +32,9 @@ func main() {
 		os.Exit(2)
 	}
 	arw, jpgPath, out := os.Args[1], os.Args[2], os.Args[3]
+	shipped := arw2uhdr.DefaultOptions()
 
-	ro := raw.DefaultOpts()
-	ro.Linear = true
-	ro.Highlight = 2
+	ro := toolopts.Raw(shipped)
 	img, _, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
@@ -42,12 +50,12 @@ func main() {
 	aff := register.Estimate(jpg, rawA, register.Options{})
 	rawA = aff.Apply(rawA, jpg.W, jpg.H)
 
-	// raw-boost defaults (match the CLI): strength 1, threshold 0.5; sweep the Chroma dial.
-	base := hdrbuild.DefaultOptions()
-	base.Mode = hdrbuild.ModeRawBoost
-	base.Strength, base.Threshold = 1, 0.5
+	// The shipped render, with only the chroma dial swept below.
+	base := toolopts.HDRBuild(shipped)
 
-	gmOpt := gainmap.DefaultOptions()
+	// Full-res + per-channel so the panels show the real per-channel gain, and no
+	// highlight neutralization so it cannot hide the dial under comparison.
+	gmOpt := toolopts.GainMap(shipped)
 	gmOpt.MultiChannel = true
 	gmOpt.ScaleFactor = 1
 	gmOpt.NeutralizeHighlights = false
@@ -66,7 +74,7 @@ func main() {
 		panel = panel.Resize(int(float64(panel.W)*s), int(float64(panel.H)*s))
 	}
 	must(panel.SavePNG8(out))
-	fmt.Println("wrote", out, "(RGB gain map  left: flat 0.3   middle: flat 1.0   right: tracked 1.0)")
+	fmt.Println("wrote", out, "(RGB gain map, chroma sweep  left: 0.3 flat (shipped)   middle: 1.0 flat   right: 1.0 tracked)")
 }
 
 func enc(im *imaging.Image) *imaging.Image {
