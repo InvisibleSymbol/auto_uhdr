@@ -14,15 +14,18 @@ import (
 // ExitCode is the process exit status. The values are a stable scripting contract.
 type ExitCode int
 
+// The published exit codes. The values are fixed; 1 is deliberately absent, so an exit 1 always
+// means an error escaped this mapping. Codes 3-8 ascend with the pipeline, which is what lets
+// batch pick the earliest failing stage when its pairs fail at different points.
 const (
-	ExitOK     ExitCode = 0
-	ExitUsage  ExitCode = 2
-	ExitInput  ExitCode = 3
-	ExitDecode ExitCode = 4
-	ExitLens   ExitCode = 5
-	ExitRender ExitCode = 6
-	ExitEncode ExitCode = 7
-	ExitWrite  ExitCode = 8
+	ExitOK     ExitCode = 0 // success
+	ExitUsage  ExitCode = 2 // bad flags, unknown command, missing arguments
+	ExitInput  ExitCode = 3 // an input file is missing or unreadable
+	ExitDecode ExitCode = 4 // raw develop
+	ExitLens   ExitCode = 5 // embedded lens metadata
+	ExitRender ExitCode = 6 // HDR rendition
+	ExitEncode ExitCode = 7 // gain map + Ultra HDR container
+	ExitWrite  ExitCode = 8 // writing the output
 )
 
 // ExitError pairs an exit code with an optional message for stderr.

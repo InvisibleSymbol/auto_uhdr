@@ -56,7 +56,7 @@ func TestUnknownCommandIsUsageError(t *testing.T) {
 func TestBareFileStillConverts(t *testing.T) {
 	silenceStderr(t)
 	dir := t.TempDir()
-	real := writeFile(t, filepath.Join(dir, "DSC1.ARW"), "raw")
+	existing := writeFile(t, filepath.Join(dir, "DSC1.ARW"), "raw")
 	writeFile(t, filepath.Join(dir, "DSC1.JPG"), "jpeg")
 	extless := writeFile(t, filepath.Join(dir, "noextension"), "raw")
 
@@ -67,7 +67,7 @@ func TestBareFileStillConverts(t *testing.T) {
 		{filepath.Join(dir, "x.arw")}, // absolute path
 		{"-o", "out.jpg", "photo.arw"},
 		{"-json", "photo.arw"},
-		{real},
+		{existing},
 		{extless},
 	} {
 		err := Dispatch(args, "test")

@@ -74,7 +74,7 @@ func LooksLikeConvertInvocation(args []string) bool {
 
 // Usage writes the top-level help.
 func Usage(w io.Writer, version string) {
-	fmt.Fprintf(w, `arw2uhdr %s — Sony ARW + JPEG → Ultra HDR (JPEG_R)
+	_, _ = fmt.Fprintf(w, `arw2uhdr %s — Sony ARW + JPEG → Ultra HDR (JPEG_R)
 
 usage:
   arw2uhdr convert [flags] <input.arw> [input.jpg]   convert a pair (default command)

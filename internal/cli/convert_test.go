@@ -66,14 +66,7 @@ func TestHelpExitsZero(t *testing.T) {
 		"inspect":         RunInspect,
 		"extract-gainmap": RunExtractGainMap,
 	}
-	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer devNull.Close()
-	stderr := os.Stderr
-	os.Stderr = devNull
-	defer func() { os.Stderr = stderr }()
+	silenceStderr(t)
 
 	for name, run := range cmds {
 		for _, flag := range []string{"-h", "-help"} {
@@ -93,14 +86,7 @@ func TestHelpExitsZero(t *testing.T) {
 
 // TestUnknownFlagIsStillUsageError makes sure exiting 0 on -h did not also swallow real errors.
 func TestUnknownFlagIsStillUsageError(t *testing.T) {
-	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer devNull.Close()
-	stderr := os.Stderr
-	os.Stderr = devNull
-	defer func() { os.Stderr = stderr }()
+	silenceStderr(t)
 
 	var ee *ExitError
 	if err := RunConvert([]string{"-no-such-flag", "x.arw"}); !errors.As(err, &ee) || ee.Code != ExitUsage {

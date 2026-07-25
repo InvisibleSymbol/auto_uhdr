@@ -81,7 +81,7 @@ func (c *convertFlags) warnNoOpFlags(o arw2uhdr.Options) {
 	set := c.explicit()
 	warn := func(name, because string) {
 		if set[name] {
-			fmt.Fprintf(warnOut, "arw2uhdr: warning: --%s has no effect %s\n", name, because)
+			_, _ = fmt.Fprintf(warnOut, "arw2uhdr: warning: --%s has no effect %s\n", name, because)
 		}
 	}
 	if o.Lens == arw2uhdr.LensOff {
