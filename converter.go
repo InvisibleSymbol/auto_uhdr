@@ -60,7 +60,7 @@ func New(o Options) *Converter {
 	return &Converter{
 		Decoder:   NewLibRawDecoder(o),
 		Corrector: NewEmbeddedLensCorrector(o),
-		Renderer:  NewHighlightRenderer(o),
+		Renderer:  NewRawBoostRenderer(o),
 		Encoder:   NewGoEncoder(o),
 		Register:  o.Register,
 		Log:       o.logger(),

@@ -92,12 +92,21 @@ func (c embeddedLensCorrector) Correct(ctx context.Context, img *Image, arwPath 
 	return sonylens.Warp(img, cp, c.warp), nil
 }
 
-// NewHighlightRenderer returns the default highlight-recovery HDR renderer.
-func NewHighlightRenderer(o Options) HDRRenderer { return highlightRenderer{opts: o.hdrOptions()} }
+// NewRawBoostRenderer returns the default HDR renderer for o: it runs [hdrbuild]
+// in the mode o.Mode selects, which for [DefaultOptions] is the JPEG-gated,
+// RAW-luminance-driven boost (hdrbuild.ModeRawBoost). HDRHighlight and HDRDevelop
+// select the other two rendition strategies.
+func NewRawBoostRenderer(o Options) HDRRenderer { return hdrRenderer{opts: o.hdrOptions()} }
 
-type highlightRenderer struct{ opts hdrbuild.Options }
+// NewHighlightRenderer returns the default HDR renderer.
+//
+// Deprecated: the name is misleading — this has built the raw-boost rendition
+// since it became the default. Use [NewRawBoostRenderer].
+func NewHighlightRenderer(o Options) HDRRenderer { return NewRawBoostRenderer(o) }
 
-func (r highlightRenderer) Render(ctx context.Context, sdrLinear, rawLinear *Image) (*Image, error) {
+type hdrRenderer struct{ opts hdrbuild.Options }
+
+func (r hdrRenderer) Render(ctx context.Context, sdrLinear, rawLinear *Image) (*Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
