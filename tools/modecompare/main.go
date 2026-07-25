@@ -1,7 +1,12 @@
-// Command modecompare renders the default JPEG-anchored HDR mode beside the
-// raw-luminance-driven, JPEG-gated mode for one pair: top row = gain maps,
-// bottom row = tonemapped HDR. Full-resolution gain maps (no downscale) so the
-// detail difference is visible.
+// Command modecompare renders the legacy JPEG-anchored highlight mode beside the
+// raw-luminance-driven, JPEG-gated mode that the tool ships as its default, for one
+// pair: top row = gain maps, bottom row = tonemapped HDR. Full-resolution gain maps
+// (no downscale) so the detail difference is visible.
+//
+// Both panels are rendered from the shipped configuration with only the mode swapped —
+// the dials below apply to both, so the picture is a comparison of the modes and not of
+// two different settings. Left is what "convert --hdr-mode highlight" produces, right is
+// what a plain "convert" produces.
 //
 // usage: modecompare [-threshold f] [-strength f] <in.ARW> <in.JPG> <out.png>
 package main
@@ -12,6 +17,7 @@ import (
 
 	"os"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
@@ -19,21 +25,22 @@ import (
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
+	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
-	threshold := flag.Float64("threshold", 0.5, "raw-boost mode JPEG gate threshold")
-	strength := flag.Float64("strength", 1.0, "raw-boost mode gain multiplier")
+	shipped := arw2uhdr.DefaultOptions()
+	threshold := flag.Float64("threshold", shipped.Threshold, "JPEG gate threshold (both modes)")
+	strength := flag.Float64("strength", shipped.Strength, "boost strength (both modes)")
 	flag.Parse()
 	if flag.NArg() < 3 {
 		fmt.Fprintln(os.Stderr, "usage: modecompare [-threshold f] [-strength f] <in.ARW> <in.JPG> <out.png>")
 		os.Exit(2)
 	}
 	arw, jpgPath, out := flag.Arg(0), flag.Arg(1), flag.Arg(2)
+	shipped.Threshold, shipped.Strength = *threshold, *strength
 
-	ro := raw.DefaultOpts()
-	ro.Linear = true
-	ro.Highlight = 2
+	ro := toolopts.Raw(shipped)
 	img, _, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
@@ -49,16 +56,14 @@ func main() {
 	aff := register.Estimate(jpg, rawA, register.Options{})
 	rawA = aff.Apply(rawA, jpg.W, jpg.H)
 
-	// current default (JPEG-anchored highlight + boost)
-	hdrH, _ := hdrbuild.Build(sdrLin, rawA, hdrbuild.DefaultOptions())
-	// raw-luminance-driven, JPEG-gated
-	oR := hdrbuild.DefaultOptions()
-	oR.Mode = hdrbuild.ModeRawBoost
-	oR.Threshold = *threshold
-	oR.Strength = *strength
-	hdrR, _ := hdrbuild.Build(sdrLin, rawA, oR)
+	// legacy JPEG-anchored highlight recovery + synthetic display boost
+	oH := shipped
+	oH.Mode = arw2uhdr.HDRHighlight
+	hdrH, _ := hdrbuild.Build(sdrLin, rawA, toolopts.HDRBuild(oH))
+	// shipped default: raw-luminance-driven, JPEG-gated
+	hdrR, _ := hdrbuild.Build(sdrLin, rawA, toolopts.HDRBuild(shipped))
 
-	gmOpt := gainmap.DefaultOptions()
+	gmOpt := toolopts.GainMap(shipped)
 	gmOpt.ScaleFactor = 1 // full-res: show the true detail
 	gmH, _, _ := gainmap.Compute(sdrLin, hdrH, gmOpt)
 	gmR, _, _ := gainmap.Compute(sdrLin, hdrR, gmOpt)
@@ -83,7 +88,7 @@ func main() {
 		panel = panel.Resize(int(float64(panel.W)*s), int(float64(panel.H)*s))
 	}
 	must(panel.SavePNG8(out))
-	fmt.Println("wrote", out, "(top: gain maps  bottom: tonemapped HDR   left=current  right=raw-driven)")
+	fmt.Println("wrote", out, "(top: gain maps  bottom: tonemapped HDR   left=highlight (legacy)  right=raw (shipped default))")
 }
 
 // tonemap compresses linear HDR into a viewable [0,1] plane (Reinhard) so highlight

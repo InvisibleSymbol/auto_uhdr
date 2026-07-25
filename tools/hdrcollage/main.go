@@ -1,6 +1,10 @@
 // Command hdrcollage builds a single Ultra HDR image whose tiles each show the real HDR effect
 // at a different threshold, so the settings can be compared on an actual HDR display.
 //
+// Every tile is rendered from the shipped configuration (arw2uhdr.DefaultOptions) with only
+// the tile's own threshold/strength substituted, so the comparison is against what the CLI
+// actually produces. -mode defaults to the shipped raw-boost mode.
+//
 // usage: hdrcollage [flags] <in.ARW> <in.JPG> <out.jpg>
 package main
 
@@ -13,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
@@ -21,6 +26,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
+	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 // minimal 5x7 bitmap font (low 5 bits per row) for digits and a few label chars.
@@ -84,7 +90,7 @@ func blit(dst, src *imaging.Image, x0, y0 int) {
 	}
 }
 
-func jpegBytes(im *imaging.Image, q int) []byte {
+func jpegBytes(im *imaging.Image, q int) ([]byte, error) {
 	out := image.NewRGBA(image.Rect(0, 0, im.W, im.H))
 	clamp := func(v float32) uint8 {
 		if v <= 0 {
@@ -102,44 +108,26 @@ func jpegBytes(im *imaging.Image, q int) []byte {
 		out.Pix[p*4+3] = 255
 	}
 	var buf bytes.Buffer
-	jpeg.Encode(&buf, out, &jpeg.Options{Quality: q})
-	return buf.Bytes()
+	if err := jpeg.Encode(&buf, out, &jpeg.Options{Quality: q}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func main() {
-	var strength float64 = 2.0
-	thrSpec := "0.65,0.45,0.30,0.15"
-	tilesSpec := "" // explicit tiles as "thr:str,thr:str,..." (overrides -thresholds/-strength)
-	tileW := 1000
-	args := []string{}
-	for i := 1; i < len(os.Args); i++ {
-		a := os.Args[i]
-		switch {
-		case a == "-strength" && i+1 < len(os.Args):
-			i++
-			strength, _ = strconv.ParseFloat(os.Args[i], 64)
-		case a == "-thresholds" && i+1 < len(os.Args):
-			i++
-			thrSpec = os.Args[i]
-		case a == "-tiles" && i+1 < len(os.Args):
-			i++
-			tilesSpec = os.Args[i]
-		case a == "-tile" && i+1 < len(os.Args):
-			i++
-			tileW, _ = strconv.Atoi(os.Args[i])
-		default:
-			args = append(args, a)
-		}
-	}
+	shipped := arw2uhdr.DefaultOptions()
+	cfg, args := parseArgs(os.Args[1:], defaultConfig(shipped))
 	if len(args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: hdrcollage [-strength S] [-thresholds a,b,c,d] <in.ARW> <in.JPG> <out.jpg>")
+		fmt.Fprintln(os.Stderr, "usage: hdrcollage [-mode M] [-strength S] [-thresholds a,b,c,d] [-tiles thr:str,...] [-tile W] <in.ARW> <in.JPG> <out.jpg>")
 		os.Exit(2)
 	}
 	arw, jpgPath, outPath := args[0], args[1], args[2]
 
-	o := raw.DefaultOpts()
-	o.Linear = true
-	o.Highlight = 2 // blend: max recovery range; SDR-guided filter gates its artifacts
+	mode, err := toolopts.ParseMode(cfg.mode)
+	must(err, "mode")
+	shipped.Mode = mode
+
+	o := toolopts.Raw(shipped)
 	img, _, err := raw.Decode(arw, o)
 	must(err, "decode")
 	cp, err := sonylens.ReadARW(arw)
@@ -152,48 +140,20 @@ func main() {
 	aff := register.Estimate(jpgIm, rawAligned, register.Options{})
 	rawAligned = aff.Apply(rawAligned, jpgIm.W, jpgIm.H)
 
-	tileH := tileW * jpgIm.H / jpgIm.W
-	sdrT := sdrLinFull.Resize(tileW, tileH)
-	rawT := rawAligned.Resize(tileW, tileH)
-	dispT := jpgIm.Resize(tileW, tileH)
+	tileH := cfg.tileW * jpgIm.H / jpgIm.W
+	sdrT := sdrLinFull.Resize(cfg.tileW, tileH)
+	rawT := rawAligned.Resize(cfg.tileW, tileH)
+	dispT := jpgIm.Resize(cfg.tileW, tileH)
 
-	// tiles: (threshold, strength) per tile
-	type tile struct{ thr, str float64 }
-	var tiles []tile
-	if tilesSpec != "" {
-		for _, tok := range strings.Split(tilesSpec, ",") {
-			parts := strings.SplitN(strings.TrimSpace(tok), ":", 2)
-			t, _ := strconv.ParseFloat(parts[0], 64)
-			s := strength
-			if len(parts) == 2 {
-				s, _ = strconv.ParseFloat(parts[1], 64)
-			}
-			tiles = append(tiles, tile{t, s})
-		}
-	} else {
-		for _, t := range strings.Split(thrSpec, ",") {
-			v, _ := strconv.ParseFloat(strings.TrimSpace(t), 64)
-			tiles = append(tiles, tile{v, strength})
-		}
-	}
-	thrs := make([]float64, len(tiles))
-	for i, t := range tiles {
-		thrs[i] = t.thr
-	}
-	cols := 2
-	rows := (len(thrs) + cols - 1) / cols
-	m := 34
-	lab := 52 // label strip height above each tile
-	GW := cols*tileW + (cols+1)*m
-	GH := rows*(tileH+lab) + (rows+1)*m
+	tiles := parseTiles(cfg)
+	g := grid{cols: 2, tileW: cfg.tileW, tileH: tileH, margin: 34, label: 52}
+	GW, GH := g.size(len(tiles))
 
 	baseDisp := imaging.New(GW, GH)
 	for i, tl := range tiles {
-		r, c := i/cols, i%cols
-		x0 := m + c*(tileW+m)
-		y0 := m + r*(tileH+lab+m) + lab
+		x0, y0 := g.origin(i)
 		blit(baseDisp, dispT, x0, y0)
-		drawText(baseDisp, fmt.Sprintf("thr %.2f  str %.1f", tl.thr, tl.str), x0+8, y0-lab+8, 5, 1, 0.92, 0.4)
+		drawText(baseDisp, fmt.Sprintf("thr %.2f  str %.1f", tl.thr, tl.str), x0+8, y0-g.label+8, 5, 1, 0.92, 0.4)
 	}
 	// sdr grid (linear) exactly matches the base we will JPEG-encode.
 	sdrGrid := linearize(baseDisp)
@@ -201,26 +161,131 @@ func main() {
 	hdrGrid := imaging.New(GW, GH)
 	copy(hdrGrid.Pix, sdrGrid.Pix)
 	for i, tl := range tiles {
-		b := hdrbuild.DefaultOptions()
-		b.Strength = tl.str
-		b.Threshold = tl.thr
-		hdr, _ := hdrbuild.Build(sdrT, rawT, b)
-		r, c := i/cols, i%cols
-		x0 := m + c*(tileW+m)
-		y0 := m + r*(tileH+lab+m) + lab
+		o := shipped
+		o.Strength, o.Threshold = tl.str, tl.thr
+		hdr, _ := hdrbuild.Build(sdrT, rawT, toolopts.HDRBuild(o))
+		x0, y0 := g.origin(i)
 		blit(hdrGrid, hdr, x0, y0)
 	}
 
-	gmOpt := gainmap.DefaultOptions()
-	gmOpt.ScaleFactor = 2
+	gmOpt := toolopts.GainMap(shipped)
 	gm, meta, err := gainmap.Compute(sdrGrid, hdrGrid, gmOpt)
 	must(err, "gainmap")
-	base := jpegBytes(baseDisp, 92)
-	uhdr, err := ultrahdr.Encode(base, gm, meta, ultrahdr.DefaultOptions())
+	base, err := jpegBytes(baseDisp, 92)
+	must(err, "jpeg")
+	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(shipped))
 	must(err, "encode")
 	must(os.WriteFile(outPath, uhdr, 0644), "write")
 	fmt.Printf("wrote %s  %dx%d  %d tiles  maxBoost=%.2f stops  %d KB\n",
 		outPath, GW, GH, len(tiles), meta.MaxLog2[0], len(uhdr)/1024)
+}
+
+// config is the collage's own knob set. The defaults come from the shipped
+// configuration, so an unflagged tile renders what "arw2uhdr convert" renders.
+type config struct {
+	mode      string
+	strength  float64
+	thrSpec   string
+	tilesSpec string // explicit tiles as "thr:str,thr:str,..." (overrides -thresholds/-strength)
+	tileW     int
+}
+
+func defaultConfig(shipped arw2uhdr.Options) config {
+	return config{
+		mode:     "raw",
+		strength: shipped.Strength,
+		thrSpec:  "0.65,0.45,0.30,0.15",
+		tileW:    1000,
+	}
+}
+
+// parseArgs pulls the collage flags out of argv (this command predates flag.FlagSet and
+// keeps its own parser so positional arguments may appear anywhere). Unrecognized
+// arguments, and a flag missing its value, are returned as positionals; a malformed
+// number leaves the default in place.
+func parseArgs(argv []string, cfg config) (config, []string) {
+	args := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		hasVal := i+1 < len(argv)
+		switch {
+		case a == "-mode" && hasVal:
+			i++
+			cfg.mode = argv[i]
+		case a == "-strength" && hasVal:
+			i++
+			if v, err := strconv.ParseFloat(argv[i], 64); err == nil {
+				cfg.strength = v
+			}
+		case a == "-thresholds" && hasVal:
+			i++
+			cfg.thrSpec = argv[i]
+		case a == "-tiles" && hasVal:
+			i++
+			cfg.tilesSpec = argv[i]
+		case a == "-tile" && hasVal:
+			i++
+			if v, err := strconv.Atoi(argv[i]); err == nil && v > 0 {
+				cfg.tileW = v
+			}
+		default:
+			args = append(args, a)
+		}
+	}
+	return cfg, args
+}
+
+// tile is one cell of the collage: the dials it renders with.
+type tile struct{ thr, str float64 }
+
+// parseTiles expands the tile spec. -tiles wins over -thresholds; a tile without its own
+// ":strength" inherits cfg.strength.
+func parseTiles(cfg config) []tile {
+	spec, withStrength := cfg.thrSpec, false
+	if cfg.tilesSpec != "" {
+		spec, withStrength = cfg.tilesSpec, true
+	}
+	toks := strings.Split(spec, ",")
+	tiles := make([]tile, 0, len(toks))
+	for _, tok := range toks {
+		parts := strings.SplitN(strings.TrimSpace(tok), ":", 2)
+		t, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		if err != nil {
+			continue // a junk token must not become a threshold-0 tile
+		}
+		s := cfg.strength
+		if withStrength && len(parts) == 2 {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil {
+				s = v
+			}
+		}
+		tiles = append(tiles, tile{t, s})
+	}
+	return tiles
+}
+
+// grid is the collage layout: cols columns of tileW×tileH tiles, each with a label strip
+// of height label above it, margin px around and between. Tiles fill row-major.
+type grid struct{ cols, tileW, tileH, margin, label int }
+
+func (g grid) rows(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return (n + g.cols - 1) / g.cols
+}
+
+// size returns the canvas dimensions holding n tiles.
+func (g grid) size(n int) (w, h int) {
+	return g.cols*g.tileW + (g.cols+1)*g.margin,
+		g.rows(n)*(g.tileH+g.label) + (g.rows(n)+1)*g.margin
+}
+
+// origin returns the top-left corner of tile i (the image, below its label strip).
+func (g grid) origin(i int) (x, y int) {
+	r, c := i/g.cols, i%g.cols
+	return g.margin + c*(g.tileW+g.margin),
+		g.margin + r*(g.tileH+g.label+g.margin) + g.label
 }
 
 func must(err error, ctx string) {

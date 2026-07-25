@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/invis/arw2uhdr/internal/color"
@@ -55,10 +56,8 @@ func main() {
 		meta.Width, meta.Height, meta.Model, cp.Orientation, *hl, k[0], k[1], k[2])
 
 	// optional crop
-	x0, y0, x1, y1 := 0, 0, jpg.W, jpg.H
-	if *crop != "" {
-		fmt.Sscanf(strings.ReplaceAll(*crop, ",", " "), "%d %d %d %d", &x0, &y0, &x1, &y1)
-	}
+	x0, y0, x1, y1, err := parseCrop(*crop, jpg.W, jpg.H)
+	must(err)
 	cw, ch := x1-x0, y1-y0
 	gap := 6
 	panel := imaging.New(cw*2+gap, ch)
@@ -79,6 +78,36 @@ func main() {
 	}
 	must(panel.SavePNG8(out))
 	fmt.Println("wrote", out, "(left=SDR, right=RAW*k)")
+}
+
+// parseCrop reads a "x0,y0,x1,y1" crop rectangle in stored pixels and checks it
+// lies inside a w×h image. An empty spec means the whole image. A malformed or
+// out-of-bounds rectangle is an error rather than a silent full-frame render (or
+// an out-of-range read while blitting).
+func parseCrop(spec string, w, h int) (x0, y0, x1, y1 int, err error) {
+	if strings.TrimSpace(spec) == "" {
+		return 0, 0, w, h, nil
+	}
+	fields := strings.Split(spec, ",")
+	if len(fields) != 4 {
+		return 0, 0, 0, 0, fmt.Errorf("crop %q: want x0,y0,x1,y1 (4 values), got %d", spec, len(fields))
+	}
+	v := make([]int, 4)
+	for i, f := range fields {
+		n, e := strconv.Atoi(strings.TrimSpace(f))
+		if e != nil {
+			return 0, 0, 0, 0, fmt.Errorf("crop %q: %q is not an integer", spec, f)
+		}
+		v[i] = n
+	}
+	x0, y0, x1, y1 = v[0], v[1], v[2], v[3]
+	if x0 < 0 || y0 < 0 || x1 > w || y1 > h {
+		return 0, 0, 0, 0, fmt.Errorf("crop %d,%d,%d,%d is outside the %dx%d image", x0, y0, x1, y1, w, h)
+	}
+	if x1 <= x0 || y1 <= y0 {
+		return 0, 0, 0, 0, fmt.Errorf("crop %d,%d,%d,%d is empty (need x1>x0 and y1>y0)", x0, y0, x1, y1)
+	}
+	return x0, y0, x1, y1, nil
 }
 
 func putTM(dst *imaging.Image, x, y int, r, g, b float32, exp float64) {

@@ -45,6 +45,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
+	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 // Layout dimensions, scaled from -scale in main. rowLabels drives both the drawn
@@ -123,13 +124,17 @@ func main() {
 	for i := range sdrGridLin.Pix {
 		sdrGridLin.Pix[i] = color.SRGBDecode(sdr.Pix[i])
 	}
-	gmo := gainmap.DefaultOptions()
+	// Grid-level map: the shipped configuration, except for three settings the grid
+	// itself dictates — full res and per-channel so a tile's gain never bins or bleeds
+	// into its neighbour or the gutter, and no highlight neutralization, which is a
+	// per-photo colour decision that has no meaning across a composited grid.
+	gmo := toolopts.GainMap(opts)
 	gmo.MultiChannel = true
 	gmo.ScaleFactor = 1
 	gmo.NeutralizeHighlights = false
 	gm, meta, err := gainmap.Compute(sdrGridLin, hdrLin, gmo)
 	must(err)
-	uhdr, err := ultrahdr.Encode(base, gm, meta, ultrahdr.DefaultOptions())
+	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(opts))
 	must(err)
 	must(os.WriteFile(out, uhdr, 0o644))
 	if err := ultrahdr.Verify(uhdr); err != nil {
@@ -148,11 +153,9 @@ func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
 	ctx := context.Background()
 	conv := arw2uhdr.New(opts) // configured stages: corrector (lens), renderer (all HDR dials)
 
-	ro := raw.DefaultOpts()
-	ro.Linear = true
-	ro.Highlight = 2
-	ro.HalfSize = true // reduced-resolution decode for showcase speed
-	ro.Demosaic = librawDemosaic(opts.Demosaic)
+	// The library's own decode setup (honours --demosaic), only half-size for speed.
+	ro := toolopts.Raw(opts)
+	ro.HalfSize = true
 	img, _, err := raw.Decode(pr.arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(pr.arw)
@@ -181,11 +184,8 @@ func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
 	hdr, err := conv.Renderer.Render(ctx, sdrLin, rawA) // --hdr-mode, --strength, --raw-lift, …
 	must(err)
 
-	gmo := gainmap.DefaultOptions()
-	gmo.MultiChannel = opts.GainMap == arw2uhdr.GainMapRGB
+	gmo := toolopts.GainMap(opts)
 	gmo.ScaleFactor = 1 // full-res for the viz row
-	gmo.NeutralizeHighlights = !opts.NoNeutralize
-	gmo.MaxBoostStops = opts.MaxBoost
 	gmViz, _, err := gainmap.Compute(sdrLin, hdr, gmo)
 	must(err)
 
@@ -196,25 +196,6 @@ func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
 		gainViz: fit(orient(gammaLift(gmViz.ToImage()), o)),
 		exposed: fit(orient(tonemapInvHLG(hdr, tone), o)),
 		hdrLin:  fit(orient(hdr, o)), // linear HDR (row 3 lift)
-	}
-}
-
-// librawDemosaic maps the public --demosaic choice to the LibRaw algorithm id used by the
-// reduced-resolution showcase decode (which builds raw.Opts directly rather than via the library).
-func librawDemosaic(d arw2uhdr.Demosaic) int {
-	switch d {
-	case arw2uhdr.DemosaicDCB:
-		return raw.DemosaicDCB
-	case arw2uhdr.DemosaicDHT:
-		return raw.DemosaicDHT
-	case arw2uhdr.DemosaicVNG:
-		return raw.DemosaicVNG
-	case arw2uhdr.DemosaicPPG:
-		return raw.DemosaicPPG
-	case arw2uhdr.DemosaicLinear:
-		return raw.DemosaicLinear
-	default:
-		return raw.DemosaicAHD
 	}
 }
 
