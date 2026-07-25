@@ -2,8 +2,12 @@
 # batch.sh — convert every ARW with a paired JPEG under the given directories to Ultra HDR.
 #
 # The binary has a native equivalent: `arw2uhdr batch -j N -o OUTDIR SRC...`. This
-# POSIX-shell version is kept for environments where the shell orchestration is
-# preferred (e.g. slotting into an existing find/xargs workflow).
+# shell version is kept for environments where the shell orchestration is preferred
+# (e.g. slotting into an existing find/xargs workflow).
+#
+# Requires bash (>= 4) and GNU find/sort/xargs: it relies on `set -o pipefail`,
+# `read -d ''` and NUL-delimited `-print0`/`-z`/`-0` so filenames with spaces or
+# newlines survive. It is not POSIX sh — running it under dash fails immediately.
 #
 # usage: batch.sh [-j N] [-o OUTDIR] [-s] [--] SRC [SRC...]
 #   -j N       parallel jobs (default 2 — each job needs ~1.5 GB RAM at 20 MP)

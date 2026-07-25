@@ -62,7 +62,7 @@ plus a new default rendering and two correctness fixes to the highlight path.
 - Redesigned subcommand CLI: `convert`, `verify`, `inspect`, `batch`, `version`.
   `inspect` folds in the former `arwmeta` debug tool; `batch` is a native
   worker-pool replacement for the shell script (the script remains for
-  POSIX-only environments).
+  shell-orchestrated workflows; it needs bash and GNU find/xargs).
 - `extract-gainmap`: pulls the appended gain-map image back out of an Ultra HDR
   file, to `<input>_gainmap.jpg` or `-o`. The map is stored in the base image's
   sensor orientation, so it is rotated to match the base's EXIF orientation and a

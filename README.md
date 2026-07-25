@@ -103,7 +103,8 @@ Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metad
 `7` encode · `8` write.
 
 `batch` uses ~1.5 GB RAM per job at 20 MP (scale `-j` accordingly) and runs ~10 s per image on a
-modern multi-core machine. `scripts/batch.sh` is a POSIX-shell equivalent.
+modern multi-core machine. `scripts/batch.sh` is a bash equivalent (bash + GNU
+find/sort/xargs; not POSIX sh).
 
 ## Library
 
