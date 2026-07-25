@@ -143,6 +143,125 @@ func TestMultiChannelRoundTrip(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Mid-range accuracy.
+//
+// TestRoundTripUniformBoost and TestMultiChannelRoundTrip both feed a *uniform*
+// boost, so every channel's own maximum is its own gain: the encoder emits 255
+// everywhere (measured: a byte histogram of exactly map[255:256] and map[255:432])
+// and the tests only ever check the saturated endpoint. The tests below sweep a
+// gain ramp so the encoding has to be accurate across the whole 0..255 code range.
+// ---------------------------------------------------------------------------
+
+// midRampScene builds a W*H ramp whose per-channel log2 gain sweeps 0..chMax[c] with a
+// deliberately off-grid exponent, so the gains do not land on exact code boundaries.
+func midRampScene(w, h int, o Options, chMax [3]float64) (sdr, hdr *imaging.Image, gains func(p, c int) float64) {
+	n := w * h
+	sdr, hdr = imaging.New(w, h), imaging.New(w, h)
+	gains = func(p, c int) float64 {
+		return chMax[c] * math.Pow(float64(p)/float64(n-1), 1.3)
+	}
+	for p := range n {
+		s := 0.03 + 0.55*float64(p)/float64(n-1)
+		for c := range 3 {
+			sdr.Pix[p*3+c] = float32(s)
+			hdr.Pix[p*3+c] = float32((s+o.OffsetSDR)*math.Exp2(gains(p, c)) - o.OffsetHDR)
+		}
+	}
+	return sdr, hdr, gains
+}
+
+// checkRoundTrip asserts the reconstruction is within half a quantizer step of the
+// requested gain. With Gamma 1 the encoder's only error source is the 8-bit quantization
+// of logRecovery, so the honest bound is (MaxLog2/255)/2 stops per channel — 0.0059 stops
+// at MaxLog2 = 3, i.e. 0.41% in value. Anything worse is a real encoding defect, not noise.
+func checkRoundTrip(t *testing.T, sdr, hdr, rec *imaging.Image, meta Metadata, gains func(p, c int) float64, nCh int) {
+	t.Helper()
+	const relTol = 0.005 // 0.5%: half an LSB at MaxLog2 = 3 is 0.406%
+	var worstStops, worstRel float64
+	for p := range sdr.W * sdr.H {
+		for c := range 3 {
+			i := p*3 + c
+			ci := c
+			if nCh == 1 {
+				ci = 0
+			}
+			stopTol := meta.MaxLog2[ci]/255/2 + 1e-6
+			got := math.Log2((float64(rec.Pix[i]) + meta.OffsetHDR[ci]) / (float64(sdr.Pix[i]) + meta.OffsetSDR[ci]))
+			dStops := math.Abs(got - gains(p, c))
+			rel := math.Abs(float64(rec.Pix[i])-float64(hdr.Pix[i])) / (float64(hdr.Pix[i]) + meta.OffsetHDR[ci])
+			worstStops, worstRel = math.Max(worstStops, dStops), math.Max(worstRel, rel)
+			if dStops > stopTol {
+				t.Fatalf("pixel %d ch %d: reconstructed %.5f stops, want %.5f (err %.6f > half-LSB %.6f)",
+					p, c, got, gains(p, c), dStops, stopTol)
+			}
+			if rel > relTol {
+				t.Fatalf("pixel %d ch %d: reconstructed %.5f, want %.5f (rel err %.5f > %.5f)",
+					p, c, rec.Pix[i], hdr.Pix[i], rel, relTol)
+			}
+		}
+	}
+	t.Logf("worst round-trip error: %.6f stops, %.5f relative", worstStops, worstRel)
+}
+
+// assertMidRange fails unless the map actually exercises the interior of the code range,
+// so the test cannot silently degenerate into the saturated-endpoint check it replaces.
+func assertMidRange(t *testing.T, gm *GainMap, wantDistinct int) {
+	t.Helper()
+	seen := map[uint8]bool{}
+	mid := 0
+	for _, b := range gm.Pix {
+		seen[b] = true
+		if b > 0 && b < 255 {
+			mid++
+		}
+	}
+	if len(seen) < wantDistinct {
+		t.Fatalf("gain map uses only %d distinct byte values, want >= %d (test is not exercising mid-range)", len(seen), wantDistinct)
+	}
+	if frac := float64(mid) / float64(len(gm.Pix)); frac < 0.9 {
+		t.Fatalf("only %.1f%% of gain-map bytes are strictly inside (0,255), want >= 90%%", 100*frac)
+	}
+}
+
+// A luminance gain map must be accurate across the whole code range, not just at 255.
+func TestRoundTripMidRangeSingleChannel(t *testing.T) {
+	o := DefaultOptions()
+	o.MaxBoostStops = 0 // derive from data: nothing is truncated, so error == quantization
+	sdr, hdr, gains := midRampScene(37, 7, o, [3]float64{3, 3, 3})
+	gm, meta, err := Compute(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMidRange(t, gm, 200)
+	checkRoundTrip(t, sdr, hdr, Reconstruct(sdr, gm, meta, 1.0), meta, gains, 1)
+}
+
+// The same sweep per channel, with three different per-channel ceilings, must survive the
+// RGB (MultiChannel) path — each channel gets its own MaxLog2 and its own code range.
+func TestRoundTripMidRangeMultiChannel(t *testing.T) {
+	o := DefaultOptions()
+	o.MultiChannel = true
+	o.NeutralizeHighlights = false // measure the per-channel encoding itself
+	o.MaxBoostStops = 0
+	chMax := [3]float64{3.0, 2.0, 1.0}
+	sdr, hdr, gains := midRampScene(37, 7, o, chMax)
+	gm, meta, err := Compute(sdr, hdr, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gm.Channels != 3 || !meta.MultiChannel {
+		t.Fatalf("expected a 3-channel map, got %d channels (MultiChannel=%v)", gm.Channels, meta.MultiChannel)
+	}
+	for c := range 3 {
+		if d := math.Abs(meta.MaxLog2[c] - chMax[c]); d > 1e-3 {
+			t.Fatalf("channel %d MaxLog2=%.5f, want %.5f", c, meta.MaxLog2[c], chMax[c])
+		}
+	}
+	assertMidRange(t, gm, 200)
+	checkRoundTrip(t, sdr, hdr, Reconstruct(sdr, gm, meta, 1.0), meta, gains, 3)
+}
+
+// ---------------------------------------------------------------------------
 // Non-finite input (finding: one negative RAW pixel zeroed the entire gain map).
 // ---------------------------------------------------------------------------
 
