@@ -106,16 +106,16 @@ the file it just wrote) and `--json` (machine-readable result on stdout). `batch
 `inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
 parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
 
-As of this change every numeric flag is range-checked: a value outside its accepted range exits `2`
-(usage) with a message naming the flag, rather than being silently clamped downstream or coerced
-back to the default.
+Every numeric flag is range-checked: a value outside its accepted range exits `2` (usage) with a
+message naming the flag, rather than being silently clamped downstream or coerced back to the
+default.
 
 Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metadata · `6` render ·
 `7` encode · `8` write.
 
-`batch` prints a summary counting converted, skipped and failed pairs separately, and — as of this
-change — exits with the same code a single `convert` would have returned for the failure, instead of
-always returning `7`. A missing JPEG and a full disk are now distinguishable to a calling script.
+`batch` prints a summary counting converted, skipped and failed pairs separately, and propagates the
+per-pair exit code: it exits with the same code a single `convert` would have returned for the
+failure, so a missing JPEG and a full disk are distinguishable to a calling script.
 
 `batch` uses ~1.5 GB RAM per job at 20 MP (scale `-j` accordingly) and runs ~10 s per image on a
 modern multi-core machine. `scripts/batch.sh` is a bash equivalent (bash + GNU

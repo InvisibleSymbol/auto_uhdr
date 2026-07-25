@@ -75,6 +75,9 @@ plus a new default rendering and two correctness fixes to the highlight path.
   multichannel round-trip, Ultra HDR container offsets, stage-error mapping)
   plus benchmarks and a sample-gated end-to-end golden test.
 - Project hygiene: CI workflow, `.golangci.yml`, `.editorconfig`, this changelog.
+  The lint config is now actually enforced: `make lint` runs it, `make check`
+  includes it, and CI gained a `golangci-lint` step. It had been configured but
+  wired into neither, so it read as coverage that was not there.
 
 ### Changed
 - Debug/dev commands moved from `cmd/` to `tools/`.
