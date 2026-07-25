@@ -36,10 +36,17 @@ Requires Go ≥ 1.24 and LibRaw headers (`apt install libraw-dev` / `brew instal
 ```
 make            # builds bin/arw2uhdr
 make tools      # builds the dev/debug tools under tools/
-make test       # unit tests (sample-based tests skip if samples are absent)
+make test       # unit tests (two ARW-parser tests need sample files — see below)
 make lint       # golangci-lint run ./... (config in .golangci.yml; needs golangci-lint v2)
 make check      # gofmt + vet + lint + test
 ```
+
+Everything runs without sample files except two `internal/sonylens` tests,
+`TestReadARW_DSC01617` and `TestReadARW_Orientation`, which check the ARW metadata parser against
+real camera files. They look for a `samples/` directory **beside the repository** — `../samples`
+relative to the repo root — holding `DSC01617.ARW`, `DSC01063.ARW`, `DSC01885.ARW` and
+`DSC02028.ARW`. Put the files anywhere else and those two tests skip, silently and successfully, so
+`make test` staying green is not by itself evidence that the parser was exercised.
 
 ## Usage
 
