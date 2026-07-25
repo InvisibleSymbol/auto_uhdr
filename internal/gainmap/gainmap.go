@@ -84,6 +84,11 @@ type GainMap struct {
 	W, H     int
 	Channels int     // 1 or 3
 	Pix      []uint8 // len == W*H*Channels
+	// ScaleFactor is the integer box-downsample factor [Compute] used per dimension, so
+	// that [Reconstruct] can invert the binning exactly (W == ceil(sdrW/ScaleFactor)).
+	// 0 means unknown — a map built by hand or parsed out of a file — and Reconstruct
+	// then falls back to the resolution ratio.
+	ScaleFactor int
 }
 
 func lum(r, g, b float32) float64 {
@@ -177,7 +182,7 @@ func Compute(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, error) {
 	sf := o.ScaleFactor
 	gw := (W + sf - 1) / sf
 	gh := (H + sf - 1) / sf
-	gm := &GainMap{W: gw, H: gh, Channels: nCh, Pix: make([]uint8, gw*gh*nCh)}
+	gm := &GainMap{W: gw, H: gh, Channels: nCh, Pix: make([]uint8, gw*gh*nCh), ScaleFactor: sf}
 
 	encodeGain := func(g float64, c int) float64 {
 		lr := (g - meta.MinLog2[c]) / (meta.MaxLog2[c] - meta.MinLog2[c])
@@ -240,17 +245,48 @@ func blurGainMap(gm *GainMap, radius int) {
 	}
 }
 
+// binIndex builds the full-resolution -> gain-map index table for one axis.
+//
+// [Compute] bins by integer division: gain-map cell v/sf box-averages source coordinates
+// [v/sf*sf, v/sf*sf+sf). The exact nearest-neighbour inverse of that is v/sf, NOT the
+// resolution ratio v*gmDim/full — the two agree only while full is a multiple of sf, and
+// diverge on every coordinate past the first short bin otherwise. sf is trusted only when
+// it actually reproduces gmDim for this axis; a gain map of unknown provenance (or one
+// paired with a differently-sized SDR) falls back to the ratio, which is what a player
+// would do.
+func binIndex(full, gmDim, sf int) []int {
+	if full < 1 {
+		return nil
+	}
+	idx := make([]int, full)
+	if gmDim < 1 {
+		return idx
+	}
+	exact := sf >= 1 && (full+sf-1)/sf == gmDim
+	for v := range idx {
+		if exact {
+			idx[v] = min(v/sf, gmDim-1)
+		} else {
+			idx[v] = min(v*gmDim/full, gmDim-1)
+		}
+	}
+	return idx
+}
+
 // Reconstruct rebuilds an HDR-linear image from an SDR-linear image + gain map + metadata,
 // at display weight (0..1). Used to validate the round-trip. The gain map is upsampled
-// (nearest) to the SDR resolution.
+// (nearest) to the SDR resolution, inverting [Compute]'s binning exactly when the gain map
+// records the ScaleFactor it was built with.
 func Reconstruct(sdr *imaging.Image, gm *GainMap, meta Metadata, weight float64) *imaging.Image {
 	W, H := sdr.W, sdr.H
 	out := imaging.New(W, H)
+	rowBin := binIndex(H, gm.H, gm.ScaleFactor)
+	colBin := binIndex(W, gm.W, gm.ScaleFactor)
 	imaging.ParallelRows(H, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
-			gy := y * gm.H / H
+			gy := rowBin[y]
 			for x := range W {
-				gx := x * gm.W / W
+				gx := colBin[x]
 				i := (y*W + x) * 3
 				gi := (gy*gm.W + gx) * gm.Channels
 				for c := range 3 {

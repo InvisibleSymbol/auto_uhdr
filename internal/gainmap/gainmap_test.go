@@ -141,3 +141,85 @@ func TestMultiChannelRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Downsampled round-trip alignment.
+// ---------------------------------------------------------------------------
+
+// Reconstruct must invert Compute's binning exactly. Compute bins with y/sf; Reconstruct
+// used to upsample with y*gm.H/H, which disagrees on every coordinate past the first short
+// bin whenever the dimension is not a multiple of sf. Measured at H=10, sf=3 (gm.H=4):
+// rows 5 and 8 read the wrong bin, and row 5 came back as 2.12 stops instead of 1.23.
+func TestReconstructInvertsComputeBinning(t *testing.T) {
+	o := DefaultOptions()
+	o.ScaleFactor = 3
+	o.MaxBoostStops = 0
+
+	// build a 1-D ramp along the given axis: coordinate v gets exactly v*0.3 stops.
+	ramp := func(w, h int) (sdr, hdr *imaging.Image) {
+		sdr, hdr = imaging.New(w, h), imaging.New(w, h)
+		for p := range w * h {
+			for c := range 3 {
+				sdr.Pix[p*3+c] = 0.25
+				hdr.Pix[p*3+c] = float32((0.25+o.OffsetSDR)*math.Exp2(float64(p)*0.3) - o.OffsetHDR)
+			}
+		}
+		return sdr, hdr
+	}
+	for _, axis := range []string{"rows", "cols"} {
+		w, h := 1, 10
+		if axis == "cols" {
+			w, h = 10, 1
+		}
+		sdr, hdr := ramp(w, h)
+		gm, meta, err := Compute(sdr, hdr, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gm.ScaleFactor != o.ScaleFactor {
+			t.Fatalf("%s: gm.ScaleFactor=%d, want %d", axis, gm.ScaleFactor, o.ScaleFactor)
+		}
+		// Decode each gain-map cell directly: this is the value Reconstruct must reproduce
+		// for every source coordinate that Compute folded into that cell.
+		cell := func(gv int) float64 {
+			enc := float64(gm.Pix[gv]) / 255
+			return meta.MinLog2[0]*(1-enc) + meta.MaxLog2[0]*enc
+		}
+		rec := Reconstruct(sdr, gm, meta, 1.0)
+		for v := range w * h {
+			i := v * 3
+			want := cell(v / o.ScaleFactor)
+			got := math.Log2((float64(rec.Pix[i]) + meta.OffsetHDR[0]) / (float64(sdr.Pix[i]) + meta.OffsetSDR[0]))
+			if math.Abs(got-want) > 1e-4 {
+				t.Errorf("%s: coordinate %d reconstructed %.4f stops but Compute binned it into cell %d = %.4f stops "+
+					"(Reconstruct read cell %d); the upsample mapping disagrees with the binning",
+					axis, v, got, v/o.ScaleFactor, want, v*len(gm.Pix)/(w*h))
+			}
+		}
+	}
+}
+
+// Every (dimension, scale factor) pair must round-trip its binning, not just H=10/sf=3.
+func TestUpsampleMappingMatchesBinningExhaustively(t *testing.T) {
+	for full := 1; full <= 64; full++ {
+		for sf := 1; sf <= 16; sf++ {
+			gmDim := (full + sf - 1) / sf
+			idx := binIndex(full, gmDim, sf)
+			for v := range full {
+				if idx[v] != v/sf {
+					t.Fatalf("full=%d sf=%d gmDim=%d: binIndex[%d]=%d, Compute bins it into %d",
+						full, sf, gmDim, v, idx[v], v/sf)
+				}
+			}
+		}
+	}
+	// An unknown ScaleFactor (a map that did not come from Compute) must still stay in range.
+	for _, sf := range []int{0, -1, 7} {
+		idx := binIndex(10, 3, sf)
+		for v, gv := range idx {
+			if gv < 0 || gv > 2 {
+				t.Fatalf("sf=%d: binIndex(10,3)[%d]=%d out of range", sf, v, gv)
+			}
+		}
+	}
+}
