@@ -24,15 +24,15 @@ type Affine struct {
 // Identity returns a no-op transform.
 func Identity() Affine { return Affine{Sx: 1, Sy: 1} }
 
-// Apply resamples mov into a W×H reference-frame image using the affine.
-func (a Affine) Apply(mov *imaging.Image, W, H int) *imaging.Image {
-	out := imaging.New(W, H)
-	oxf := a.OxFrac * float64(W)
-	oyf := a.OyFrac * float64(H)
-	imaging.ParallelRows(H, func(y0, y1 int) {
+// Apply resamples mov into a w×h reference-frame image using the affine.
+func (a Affine) Apply(mov *imaging.Image, w, h int) *imaging.Image {
+	out := imaging.New(w, h)
+	oxf := a.OxFrac * float64(w)
+	oyf := a.OyFrac * float64(h)
+	imaging.ParallelRows(h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			sy := a.Sy*float64(y) + oyf
-			for x := range W {
+			for x := range w {
 				sx := a.Sx*float64(x) + oxf
 				r, g, b := mov.SampleBilinear(sx, sy)
 				out.Set(x, y, r, g, b)

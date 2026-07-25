@@ -8,10 +8,10 @@ import (
 )
 
 // synthetic textured image
-func checker(W, H int) *imaging.Image {
-	im := imaging.New(W, H)
-	for y := 0; y < H; y++ {
-		for x := 0; x < W; x++ {
+func checker(w, h int) *imaging.Image {
+	im := imaging.New(w, h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
 			v := float32(0.2)
 			if (x/17+y/17)%2 == 0 {
 				v = 0.8
