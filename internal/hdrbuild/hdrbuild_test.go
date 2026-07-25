@@ -9,39 +9,81 @@ import (
 	"github.com/invis/arw2uhdr/internal/imaging"
 )
 
+// goldenScene is the scene TestGoldenCurveV10 locks the rendition against: a luma ramp whose
+// JPEG clips at x >= clipFrom while the RAW keeps climbing to 3.0. The clipped block is the
+// point — the previous version of this test used raw == sdr everywhere, which made every golden
+// number independent of the RAW. Measured: zeroing the whole RAW input left all seven samples
+// bit-identical, so the test could not tell the recovery path from its absence.
+//
+// The RAW only ever reaches the output above RecoverLo (0.90 luma), so a scene that never clips
+// exercises none of it.
+func goldenScene(withRaw bool) (sdr, raw *imaging.Image) {
+	const W, H = 256, 4
+	const clipFrom = 214 // ~0.84 of the ramp: sdr saturates here, raw does not
+	sdr, raw = imaging.New(W, H), imaging.New(W, H)
+	for y := range H {
+		for x := range W {
+			i := (y*W + x) * 3
+			t := float32(x) / float32(W-1)
+			s, r := t, t
+			if x >= clipFrom { // JPEG clipped flat; RAW still carries scene detail
+				s = 1.0
+				r = 1.0 + 2.0*float32(x-clipFrom)/float32(W-1-clipFrom)
+			}
+			if !withRaw {
+				r = 0
+			}
+			for c := range 3 {
+				sdr.Pix[i+c] = s
+				raw.Pix[i+c] = r
+			}
+		}
+	}
+	return sdr, raw
+}
+
 // TestGoldenCurveV10 locks the tuned default rendition ("v10"). The expected
 // outputs were captured from the validated build; a change here means the default
 // HDR look moved, which must be a deliberate, reviewed decision — not a silent
 // side effect of a refactor. Regenerate intentionally if the curve is retuned.
+//
+// The top three samples sit in the clipped block, so the RAW is load-bearing here: the control
+// pass at the bottom fails the test if the RAW input stops reaching the output at all.
 func TestGoldenCurveV10(t *testing.T) {
-	const W, H = 256, 4
-	sdr := imaging.New(W, H)
-	raw := imaging.New(W, H)
-	for y := range H {
-		for x := range W {
-			v := float32(x) / float32(W-1)
-			i := (y*W + x) * 3
-			for c := range 3 {
-				sdr.Pix[i+c] = v
-				raw.Pix[i+c] = v
-			}
-		}
+	sdr, raw := goldenScene(true)
+	hdr, k, err := Compute(sdr, raw, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
 	}
-	hdr, k := Build(sdr, raw, DefaultOptions())
 	if k != [3]float64{1, 1, 1} {
-		t.Fatalf("anchor gains drifted for raw==sdr: %v", k)
+		t.Fatalf("anchor gains drifted for raw==sdr in the midtones: %v", k)
 	}
 	golden := []struct {
 		x    int
 		want float32
 	}{
 		{25, 0.098039}, {76, 0.298039}, {128, 0.951051}, {166, 1.841251},
-		{217, 2.406936}, {238, 2.639865}, {253, 2.806243},
+		{213, 2.362569}, {220, 3.656259}, {232, 5.308692}, {253, 7.200730},
 	}
 	for _, g := range golden {
 		got := hdr.Pix[g.x*3]
 		if math.Abs(float64(got-g.want)) > 1e-4 {
 			t.Errorf("curve moved at x=%d: got %.6f want %.6f", g.x, got, g.want)
+		}
+	}
+
+	// Control: the same scene with no RAW at all must NOT reproduce the golden values in the
+	// clipped block. This is what makes the numbers above a test of the recovery path rather
+	// than of the boost ramp alone.
+	sdrNoRaw, noRaw := goldenScene(false)
+	ctrl, _, err := Compute(sdrNoRaw, noRaw, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []int{220, 232, 253} {
+		if math.Abs(float64(ctrl.Pix[x*3]-hdr.Pix[x*3])) < 1e-3 {
+			t.Errorf("x=%d renders identically with and without the RAW (%.6f): the golden "+
+				"values are not testing the recovery path", x, ctrl.Pix[x*3])
 		}
 	}
 }
@@ -58,6 +100,15 @@ func pair(luma float32) (*imaging.Image, *imaging.Image) {
 	return sdr, raw
 }
 
+// TestRawBoostGatesShadowsLiftsHighlights checks the three things ModeRawBoost promises: the
+// clipped highlight comes back at the value the RAW measured, the shadow stays put despite a
+// bright RAW sample there, and the midtone is untouched.
+//
+// The highlight assertion is TWO-SIDED on purpose. It used to be `hdr < 1.5` — a floor only —
+// which passed for Strength 1, 2 and 4 alike (measured 2.00, 4.21 and 7.97 on this scene), so
+// the test could not see a boost four times larger than the RAW justifies. That one-sided check
+// is why the Strength coercion bug survived. Strength 1 means "exactly what the RAW says", so
+// the assertion is now that the pixel lands ON the RAW value.
 func TestRawBoostGatesShadowsLiftsHighlights(t *testing.T) {
 	const W, H = 8, 6
 	sdr := imaging.New(W, H)
@@ -72,8 +123,9 @@ func TestRawBoostGatesShadowsLiftsHighlights(t *testing.T) {
 			set(raw, x, y, 0.4)
 		}
 	}
+	const rawHighlight = 2.0
 	set(sdr, 0, 0, 0.95) // clipped highlight, RAW has headroom
-	set(raw, 0, 0, 2.0)
+	set(raw, 0, 0, rawHighlight)
 	set(sdr, 1, 0, 0.20) // shadow with a bright/noisy RAW value
 	set(raw, 1, 0, 1.5)
 
@@ -81,18 +133,42 @@ func TestRawBoostGatesShadowsLiftsHighlights(t *testing.T) {
 	o.Mode = ModeRawBoost
 	o.Strength = 1
 	o.Threshold = 0.5
-	hdr, k := Build(sdr, raw, o)
+	hdr, k, err := Compute(sdr, raw, o)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if math.Abs(k[0]-1) > 0.05 {
 		t.Fatalf("anchor k=%v, want ~1", k)
 	}
-	if hdr.Pix[0] < 1.5 { // highlight lifted toward the RAW (~2.0)
-		t.Errorf("clipped highlight not lifted toward RAW: %v", hdr.Pix[0])
+	// Strength 1 is a multiplier of exactly 1 on the measured RAW/JPEG ratio, so the recovered
+	// highlight must land on the RAW value — not merely somewhere above the JPEG.
+	if got := float64(hdr.Pix[0]); math.Abs(got-rawHighlight) > 0.05 {
+		t.Errorf("clipped highlight = %.4f, want the RAW value %.2f at Strength 1", got, rawHighlight)
 	}
 	if s := hdr.Pix[(0*W+1)*3]; s > 0.25 { // shadow masked despite bright RAW
 		t.Errorf("shadow got boosted (noise would leak): %v", s)
 	}
 	if m := hdr.Pix[(3*W+3)*3]; math.Abs(float64(m)-0.4) > 0.02 { // midtone untouched
 		t.Errorf("midtone changed: %v", m)
+	}
+
+	// And the same pixel must track Strength in both directions: halving it must undershoot the
+	// RAW value and doubling it must overshoot. A one-sided check cannot see the difference.
+	o.Strength = 0.5
+	half, _, err := Compute(sdr, raw, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Strength = 2
+	twice, _, err := Compute(sdr, raw, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if float64(half.Pix[0]) >= rawHighlight {
+		t.Errorf("Strength 0.5 reached %.4f, at or past the RAW value %.2f", half.Pix[0], rawHighlight)
+	}
+	if float64(twice.Pix[0]) <= rawHighlight {
+		t.Errorf("Strength 2 reached only %.4f, not past the RAW value %.2f", twice.Pix[0], rawHighlight)
 	}
 }
 
