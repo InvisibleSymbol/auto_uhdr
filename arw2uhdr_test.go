@@ -7,10 +7,12 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/invis/arw2uhdr"
@@ -363,5 +365,103 @@ func TestConvertHonoursCancellation(t *testing.T) {
 	_, err := conv.Convert(ctx, arw2uhdr.Input{ARW: "x.arw", JPEG: jpg, Output: filepath.Join(dir, "o.jpg")})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("expected context.Canceled, got %v", err)
+	}
+}
+
+// capturingHandler records the attributes of every Debug record, so a test can assert that a
+// diagnostic actually reached the caller's logger rather than merely being computed.
+type capturingHandler struct {
+	mu   *sync.Mutex
+	recs *[]map[string]any
+}
+
+func (h capturingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h capturingHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h capturingHandler) WithGroup(string) slog.Handler            { return h }
+func (h capturingHandler) Handle(_ context.Context, r slog.Record) error {
+	m := map[string]any{"msg": r.Message}
+	r.Attrs(func(a slog.Attr) bool { m[a.Key] = a.Value.Any(); return true })
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*h.recs = append(*h.recs, m)
+	return nil
+}
+
+// TestBoostCeilingTruncationIsReported pins the one user-visible consequence of MaxBoost meaning
+// two different things: hdrbuild's softShoulder caps an absolute value (2^stops) while
+// gainmap.Compute caps the SDR->HDR ratio, so wherever SDR < 1 the encoder clamps samples the
+// renderer was happy to produce and the highlight reconstructs dimmer than asked. The encoder
+// computes that loss; this asserts it reaches the caller's logger, because a statistic nothing
+// consumes is the same as no statistic. It drives the encoder stage directly, with hand-built
+// SDR/HDR pairs, rather than through hdrbuild: anchorGains normalises a synthetic scene so
+// thoroughly that the ratio stays under the cap, which is exactly why the divergence is only
+// visible on real data under a hard push.
+func TestBoostCeilingTruncationIsReported(t *testing.T) {
+	const W, H = 32, 32
+	jpgPath := filepath.Join(t.TempDir(), "base.jpg")
+	writeRampJPEG(t, jpgPath, W, H, 1.0)
+	base, err := os.ReadFile(jpgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A dim SDR ramp under an HDR image pinned at the absolute ceiling: for an SDR sample s the
+	// required ratio is ceiling/s, which grows without bound as s falls. This is precisely the
+	// geometry softShoulder produces and gainmap's ratio cap then clamps.
+	const ceilStops = 2.0
+	newPair := func() (*arw2uhdr.Image, *arw2uhdr.Image) {
+		sdr := &arw2uhdr.Image{W: W, H: H, Pix: make([]float32, W*H*3)}
+		hdr := &arw2uhdr.Image{W: W, H: H, Pix: make([]float32, W*H*3)}
+		for y := range H {
+			for x := range W {
+				s := float32(0.05 + 0.95*float64(x)/float64(W-1))
+				for c := range 3 {
+					i := (y*W+x)*3 + c
+					sdr.Pix[i] = s
+					hdr.Pix[i] = float32(math.Exp2(ceilStops))
+				}
+			}
+		}
+		return sdr, hdr
+	}
+
+	run := func(maxBoost float64) map[string]any {
+		t.Helper()
+		var mu sync.Mutex
+		var recs []map[string]any
+		opts := arw2uhdr.DefaultOptions()
+		opts.MaxBoost = maxBoost
+		opts.Logger = slog.New(capturingHandler{mu: &mu, recs: &recs})
+		sdr, hdr := newPair()
+		if _, err := arw2uhdr.NewGoEncoder(opts).Encode(context.Background(), base, sdr, hdr); err != nil {
+			t.Fatalf("Encode(maxBoost=%v): %v", maxBoost, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range recs {
+			if strings.Contains(r["msg"].(string), "truncated") {
+				return r
+			}
+		}
+		return nil
+	}
+
+	// The dimmest sample asks for ceilStops - log2(0.05) = 6.32 stops, far over a 3-stop cap.
+	got := run(3.0)
+	if got == nil {
+		t.Fatalf("no truncation reported though the dimmest sample needs %.2f stops against a 3-stop cap",
+			ceilStops-math.Log2(0.05))
+	}
+	if frac, _ := got["truncated_frac"].(float64); frac <= 0 {
+		t.Errorf("truncated_frac = %v, want > 0", frac)
+	}
+	if req, _ := got["max_required_stops"].(float64); req <= 3.0 {
+		t.Errorf("max_required_stops = %v, want above the 3.0-stop ceiling that caused the clamp", req)
+	}
+
+	// A ceiling above what any sample asks for must stay quiet, so the diagnostic means
+	// something when it does fire.
+	if r := run(8.0); r != nil {
+		t.Errorf("reported truncation under a ceiling no sample reaches: %v", r)
 	}
 }

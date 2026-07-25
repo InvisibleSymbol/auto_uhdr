@@ -3,6 +3,7 @@ package arw2uhdr
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
@@ -125,21 +126,41 @@ func (r hdrRenderer) Render(ctx context.Context, sdrLinear, rawLinear *Image) (*
 
 // NewGoEncoder returns the default pure-Go gain-map + JPEG_R encoder.
 func NewGoEncoder(o Options) UltraHDREncoder {
-	return goEncoder{gm: o.gainmapOptions(), enc: o.encodeOptions()}
+	return goEncoder{gm: o.gainmapOptions(), enc: o.encodeOptions(), log: o.logger()}
 }
 
 type goEncoder struct {
 	gm  gainmap.Options
 	enc ultrahdr.Options
+	log *slog.Logger
+}
+
+// logger tolerates a zero-value goEncoder, as [Converter]'s other stages do.
+func (e goEncoder) logger() *slog.Logger {
+	if e.log == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return e.log
 }
 
 func (e goEncoder) Encode(ctx context.Context, baseJPEG []byte, sdrLinear, hdrLinear *Image) (EncodeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return EncodeResult{}, err
 	}
-	gm, meta, err := gainmap.Compute(sdrLinear, hdrLinear, e.gm)
+	// ComputeWithStats rather than Compute: MaxBoost caps an absolute value in hdrbuild and a
+	// ratio here, so under a hard push some highlights come back dimmer than the HDR image
+	// asked for. That loss is otherwise completely invisible — the encoder just clamps. Report
+	// it so a caller who pushes --strength can see what it cost instead of guessing.
+	gm, meta, stats, err := gainmap.ComputeWithStats(sdrLinear, hdrLinear, e.gm)
 	if err != nil {
 		return EncodeResult{}, err
+	}
+	if frac := stats.TruncatedFrac(); frac > 0 {
+		e.logger().Debug("gain map truncated by the boost ceiling",
+			"truncated_frac", frac,
+			"max_boost_stops", e.gm.MaxBoostStops,
+			"max_required_stops", max(stats.MaxRequiredLog2[0], stats.MaxRequiredLog2[1], stats.MaxRequiredLog2[2]),
+			"saturated_frac", stats.SaturatedFrac())
 	}
 	data, err := ultrahdr.Encode(baseJPEG, gm, meta, e.enc)
 	if err != nil {
