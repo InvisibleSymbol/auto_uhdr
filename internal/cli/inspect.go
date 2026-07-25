@@ -14,8 +14,8 @@ func RunInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "emit the parsed correction parameters as JSON")
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	if fs.NArg() < 1 {
 		return usageErr("inspect: missing <file.arw>")

@@ -28,8 +28,8 @@ func RunConvert(args []string) error {
 		fmt.Fprintf(os.Stderr, "usage: arw2uhdr convert [flags] <input.arw> [input.jpg]\n\nflags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 
 	pos := fs.Args()
@@ -54,6 +54,7 @@ func RunConvert(args []string) error {
 	if out == "" {
 		out = deriveOutput(jpg)
 	}
+
 	if *skip {
 		if _, err := os.Stat(out); err == nil {
 			if *jsonOut {

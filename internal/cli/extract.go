@@ -25,8 +25,8 @@ func RunExtractGainMap(args []string) error {
 	fs.SetOutput(os.Stderr)
 	out := fs.String("o", "", "output path (default: <input>_gainmap.jpg, or .png with -lift)")
 	lift := fs.Bool("lift", false, "gamma-brighten for visibility and write a PNG (not colorimetric)")
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	if fs.NArg() < 1 {
 		return usageErr("extract-gainmap: missing <file.jpg>")

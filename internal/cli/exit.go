@@ -5,6 +5,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 
 	"github.com/invis/arw2uhdr"
@@ -61,4 +62,21 @@ func convertExit(err error) *ExitError {
 		}
 	}
 	return &ExitError{Code: code, Message: err.Error()}
+}
+
+// parseFlags parses args into fs and reports whether the caller should stop.
+//
+// -h/-help is a request that succeeded, not a usage error: flag returns flag.ErrHelp after
+// fs.Usage has already printed, so map that to (stop=true, err=nil) and exit 0. `arw2uhdr -h`
+// has always exited 0 while `arw2uhdr convert -h` exited 2, and main.go points users at exactly
+// that second form. Any other parse failure is ExitUsage with an empty message, because flag has
+// already written the reason and the usage block to fs's output.
+func parseFlags(fs *flag.FlagSet, args []string) (stop bool, err error) {
+	if perr := fs.Parse(args); perr != nil {
+		if errors.Is(perr, flag.ErrHelp) {
+			return true, nil
+		}
+		return true, &ExitError{Code: ExitUsage}
+	}
+	return false, nil
 }

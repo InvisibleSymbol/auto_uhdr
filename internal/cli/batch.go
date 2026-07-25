@@ -31,8 +31,8 @@ func RunBatch(args []string) error {
 		fmt.Fprintf(os.Stderr, "usage: arw2uhdr batch [flags] <dir|file>...\n\nflags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
-		return &ExitError{Code: ExitUsage}
+	if stop, err := parseFlags(fs, args); stop {
+		return err
 	}
 	roots := fs.Args()
 	if len(roots) == 0 {
