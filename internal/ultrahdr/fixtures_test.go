@@ -8,10 +8,11 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 )
 
-// sampleGainMap returns a small gain map with the given channel count and matching
-// metadata (per-channel rdf:Seq metadata for the 3-channel case).
-func sampleGainMap(w, h, channels int) (*gainmap.GainMap, gainmap.Metadata) {
-	gm := &gainmap.GainMap{W: w, H: h, Channels: channels, Pix: make([]uint8, w*h*channels)}
+// sampleGainMap returns a small single-channel gain map with matching metadata. The
+// multi-channel path is exercised by TestRoundTripThreeChannelGainMap, which needs
+// per-channel constants of its own.
+func sampleGainMap(w, h int) (*gainmap.GainMap, gainmap.Metadata) {
+	gm := &gainmap.GainMap{W: w, H: h, Channels: 1, Pix: make([]uint8, w*h)}
 	for i := range gm.Pix {
 		gm.Pix[i] = uint8(i % 256)
 	}
@@ -19,10 +20,6 @@ func sampleGainMap(w, h, channels int) (*gainmap.GainMap, gainmap.Metadata) {
 		MaxLog2: [3]float64{1.5, 1.5, 1.5}, Gamma: [3]float64{1, 1, 1},
 		OffsetSDR: [3]float64{0.015625, 0.015625, 0.015625},
 		OffsetHDR: [3]float64{0.015625, 0.015625, 0.015625}, CapacityMax: 1.5,
-	}
-	if channels == 3 {
-		meta.MultiChannel = true
-		meta.MaxLog2 = [3]float64{1.5, 1.25, 1}
 	}
 	return gm, meta
 }

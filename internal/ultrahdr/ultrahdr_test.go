@@ -46,7 +46,7 @@ func TestIsXMPSegMatchesOnlyTheXMPAPP1(t *testing.T) {
 // End to end: the Exif block of a base whose Exif embeds XMP must survive Encode.
 func TestEncodeKeepsExifThatEmbedsXMP(t *testing.T) {
 	base := realisticBase(t, 32, 24, true)
-	gm, meta := sampleGainMap(8, 6, 1)
+	gm, meta := sampleGainMap(8, 6)
 	out, err := Encode(base, gm, meta, DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestEncodeKeepsExifThatEmbedsXMP(t *testing.T) {
 func TestEncodeTruncatesTrailingDataAtEOI(t *testing.T) {
 	trailer := []byte("TRAILING-JUNK-NOT-PART-OF-THE-IMAGE")
 	base, decoy, _ := multiScanJPEG(trailer)
-	gm, meta := sampleGainMap(8, 6, 1)
+	gm, meta := sampleGainMap(8, 6)
 	out, err := Encode(base, gm, meta, DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestReEncodeDropsThePreviousGainMap(t *testing.T) {
 	}
 	oldGM := bytes.Clone(once[oldStart : oldStart+oldSize])
 
-	gm, meta := sampleGainMap(8, 8, 1)
+	gm, meta := sampleGainMap(8, 8)
 	twice, err := Encode(once, gm, meta, DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
