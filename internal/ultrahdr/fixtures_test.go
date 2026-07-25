@@ -140,6 +140,133 @@ func multiScanJPEG(trailer []byte) (file []byte, decoy []byte, realEOI int) {
 	return out, decoy, realEOI
 }
 
+// ---- MPF fixtures ----
+type mpImage struct{ attr, size, offset uint32 }
+
+// buildMPFSeg assembles an MPF APP2 segment the way another vendor might: a chosen byte
+// order, and extraTags dummy MP Index IFD tags placed before the MP Entry tag so the MP
+// Entry value does NOT land at the endian+50 this package's own writer happens to use.
+func buildMPFSeg(bo binary.ByteOrder, imgs []mpImage, extraTags int, numImagesDecl uint32) []byte {
+	nEntries := 3 + extraTags
+	ifdOff := 8                             // relative to endian
+	dataOff := ifdOff + 2 + nEntries*12 + 4 // MP Entry value data, relative to endian
+	endianLen := dataOff + 16*len(imgs)     // payload after "MPF\0"
+	payload := make([]byte, 4+endianLen)    // "MPF\0" + endian block
+	copy(payload, "MPF\x00")
+	e := payload[4:] // e[0] == MP Endian field
+
+	if bo == binary.BigEndian {
+		copy(e, "MM")
+	} else {
+		copy(e, "II")
+	}
+	bo.PutUint16(e[2:], 0x002A)
+	bo.PutUint32(e[4:], uint32(ifdOff))
+
+	bo.PutUint16(e[ifdOff:], uint16(nEntries))
+	p := ifdOff + 2
+	put := func(tag, typ uint16, count uint32, val []byte) {
+		bo.PutUint16(e[p:], tag)
+		bo.PutUint16(e[p+2:], typ)
+		bo.PutUint32(e[p+4:], count)
+		copy(e[p+8:p+12], val)
+		p += 12
+	}
+	u32 := func(v uint32) []byte { b := make([]byte, 4); bo.PutUint32(b, v); return b }
+
+	put(0xB000, 7, 4, []byte("0100"))     // MPFVersion
+	put(0xB001, 4, 1, u32(numImagesDecl)) // NumberOfImages
+	for i := 0; i < extraTags; i++ {      // vendor padding tags before MP Entry
+		put(0xB003+uint16(i), 7, 4, []byte{0, 0, 0, 0})
+	}
+	put(0xB002, 7, uint32(16*len(imgs)), u32(uint32(dataOff))) // MP Entry
+	bo.PutUint32(e[p:], 0)                                     // next IFD
+
+	for i, im := range imgs {
+		q := dataOff + 16*i
+		bo.PutUint32(e[q:], im.attr)
+		bo.PutUint32(e[q+4:], im.size)
+		bo.PutUint32(e[q+8:], im.offset)
+	}
+
+	seg := make([]byte, 0, 4+len(payload))
+	seg = append(seg, 0xFF, 0xE2)
+	seg = append(seg, byte((len(payload)+2)>>8), byte(len(payload)+2))
+	seg = append(seg, payload...)
+	return seg
+}
+
+// thirdPartyUHDR builds a two-image container: base JPEG with an MPF APP2 inserted right
+// after SOI, and a second JPEG appended. Returns the file and the true gain-map range.
+func thirdPartyUHDR(t *testing.T, bo binary.ByteOrder, extraTags int, numImagesDecl uint32) (file []byte, gmStart, gmSize int) {
+	t.Helper()
+	base := tinyJPEG(t, 32, 24)
+	gmJPEG := tinyJPEG(t, 8, 8)
+
+	probe := buildMPFSeg(bo, []mpImage{{}, {}}, extraTags, numImagesDecl)
+	endianAbs := 2 + 8 // SOI + (marker+len+"MPF\0")
+	primaryLen := 2 + len(probe) + len(base) - 2
+	gmStart = primaryLen
+	gmSize = len(gmJPEG)
+
+	seg := buildMPFSeg(bo, []mpImage{
+		{attr: 0x20030000, size: uint32(primaryLen), offset: 0},
+		{attr: 0, size: uint32(gmSize), offset: uint32(gmStart - endianAbs)},
+	}, extraTags, numImagesDecl)
+
+	out := make([]byte, 0, primaryLen+gmSize)
+	out = append(out, 0xFF, 0xD8)
+	out = append(out, seg...)
+	out = append(out, base[2:]...)
+	if len(out) != primaryLen {
+		t.Fatalf("fixture arithmetic wrong: %d != %d", len(out), primaryLen)
+	}
+	out = append(out, gmJPEG...)
+	return out, gmStart, gmSize
+}
+
+// decoyMPF returns a JPEG with NO MPF APP2 segment anywhere, carrying a decoy "MPF\0"
+// blob where a whole-file byte search finds it: either inside a COM segment or inside the
+// entropy-coded scan data. The blob is laid out exactly the way a locator that hardcodes
+// the MP Entry at endian+50 expects, and its size/offset words point at a thumbnail
+// appended after the EOI — so such a locator reports a gain map in a file that has none.
+func decoyMPF(t *testing.T, inScan bool) []byte {
+	t.Helper()
+	thumb := tinyJPEG(t, 8, 8)
+
+	// "MPF\0" + MP Endian field + 50 bytes to the MP Entry + two 16-byte entries.
+	blob := make([]byte, 4+50+32)
+	copy(blob, "MPF\x00")
+	copy(blob[4:], "MM")
+	binary.BigEndian.PutUint16(blob[6:], 0x002A)
+	binary.BigEndian.PutUint32(blob[8:], 8)
+
+	entropy := []byte{0x12, 0x34, 0xFF, 0x00, 0x56, 0x78}
+	out := []byte{0xFF, 0xD8}
+	out = append(out, jfifAPP0()...)
+	if !inScan {
+		out = append(out, markerSeg(0xFE, blob)...) // COM before the tables
+	}
+	out = append(out, markerSeg(0xDB, []byte{0x00, 0x11, 0x22})...) // DQT
+	out = append(out, markerSeg(0xC0, []byte{0x08, 0x00, 0x10})...) // SOF0
+	out = append(out, markerSeg(0xDA, []byte{0x01, 0x00, 0x00})...) // SOS
+	out = append(out, entropy...)
+	blobAbs := len(out)
+	if inScan {
+		out = append(out, blob...) // decoy in the entropy-coded data
+	} else {
+		blobAbs = bytes.Index(out, []byte("MPF\x00"))
+	}
+	out = append(out, entropy...)
+	out = append(out, 0xFF, 0xD9)
+
+	// Patch the decoy so it points at the thumbnail we are about to append.
+	endianAbs := blobAbs + 4
+	binary.BigEndian.PutUint32(out[blobAbs+4+50+16+4:], uint32(len(thumb)))
+	binary.BigEndian.PutUint32(out[blobAbs+4+50+16+8:], uint32(len(out)-endianAbs))
+	return append(out, thumb...)
+}
+
 // countMarkers reports how many FFxx segments with the given marker appear in the header
 // chain of a JPEG (the walk stops at SOS, so entropy-coded data is never counted).
 func countMarkers(t *testing.T, data []byte, marker byte, payloadPrefix string) int {
