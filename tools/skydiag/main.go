@@ -2,6 +2,10 @@
 // ARW+JPEG pair, to debug spatial discontinuities (e.g. a blown sky that only
 // partly brightens). Writes a side-by-side PNG and prints region stats.
 //
+// It has no dials on purpose: it renders exactly the shipped configuration
+// (arw2uhdr.DefaultOptions — raw-boost mode, RGB gain map, full resolution), so what it
+// shows is what a plain "arw2uhdr convert" produces.
+//
 // usage: skydiag <in.ARW> <in.JPG> <out.png>
 package main
 
@@ -9,6 +13,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
@@ -16,6 +21,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
+	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
@@ -24,10 +30,9 @@ func main() {
 		os.Exit(2)
 	}
 	arw, jpgPath, out := os.Args[1], os.Args[2], os.Args[3]
+	shipped := arw2uhdr.DefaultOptions()
 
-	ro := raw.DefaultOpts()
-	ro.Linear = true
-	ro.Highlight = 2
+	ro := toolopts.Raw(shipped)
 	img, meta, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
@@ -44,12 +49,10 @@ func main() {
 	rawAligned = aff.Apply(rawAligned, jpg.W, jpg.H)
 	fmt.Printf("model=%s orient=%d reg Sx=%.4f Sy=%.4f\n", meta.Model, cp.Orientation, aff.Sx, aff.Sy)
 
-	hdr, k := hdrbuild.Build(sdrLin, rawAligned, hdrbuild.DefaultOptions())
+	hdr, k := hdrbuild.Build(sdrLin, rawAligned, toolopts.HDRBuild(shipped))
 	fmt.Printf("anchor k=[%.2f %.2f %.2f]\n", k[0], k[1], k[2])
 
-	gmo := gainmap.DefaultOptions()
-	gmo.MultiChannel = true
-	gmo.ScaleFactor = 4
+	gmo := toolopts.GainMap(shipped)
 	gm, gmeta, err := gainmap.Compute(sdrLin, hdr, gmo)
 	must(err)
 	fmt.Printf("gainmap %dx%d ch=%d  maxLog2=[%.3f %.3f %.3f]\n",
