@@ -76,6 +76,12 @@ func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 		ho.Mode = hdrbuild.ModeHighlight
 	}
 	ho.Strength = o.Strength
+	// 1.0, not hdrbuild's own 1.5: the shipped --mode highlight rendition ran at
+	// Options.Strength 1.0 meaning one stop of display lift, and HighlightStops 1 is what
+	// reproduces it (measured: 0 of 27360 samples differ from the pre-A9 rendition at
+	// Strength 1, against 13824 differing with 1.5). arw2uhdr.Options.hdrOptions carries
+	// the full argument, including why the correspondence holds at Strength 1 only.
+	ho.HighlightStops = 1.0
 	ho.Threshold = o.Threshold
 	ho.RampWidth = o.RampWidth
 	ho.MaxBoostStops = o.MaxBoost

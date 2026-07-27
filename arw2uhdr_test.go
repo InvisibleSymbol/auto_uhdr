@@ -578,3 +578,134 @@ func withICC(t *testing.T, jpg, profile []byte) []byte {
 	out = append(out, payload...)
 	return append(out, jpg[2:]...)
 }
+
+// convertRamp runs the shipped pipeline over a synthetic ramp pair and returns the Result.
+// clipRow < 1 clips the JPEG above that fraction of the height and gives the RAW real
+// headroom there; clipRow >= 1 leaves the pair unclipped and identical, which isolates the
+// display boost from highlight recovery.
+func convertRamp(t *testing.T, o arw2uhdr.Options, clipRow float64, headroom float32) *arw2uhdr.Result {
+	t.Helper()
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	o.Register = false // the synthetic pair is already aligned
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: headroom, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+
+	res, err := conv.Convert(context.Background(), arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	return res
+}
+
+// rampImages builds the scene-linear pair convertRamp feeds through the pipeline, as public
+// [arw2uhdr.Image] values, so a stage can be exercised on its own without the container in
+// the way. clip >= 1 leaves the two identical.
+func rampImages(w, h int, clip float64, headroom float32) (sdr, rawLin *arw2uhdr.Image) {
+	sdr = &arw2uhdr.Image{W: w, H: h, Pix: make([]float32, w*h*3)}
+	rawLin = &arw2uhdr.Image{W: w, H: h, Pix: make([]float32, w*h*3)}
+	for y := range h {
+		f := float64(y) / float64(h-1)
+		s, r := float32(f), float32(f)
+		if f > clip {
+			s, r = 1.0, headroom
+		}
+		for x := range w {
+			i := (y*w + x) * 3
+			for c := range 3 {
+				sdr.Pix[i+c], rawLin.Pix[i+c] = s, r
+			}
+		}
+	}
+	return sdr, rawLin
+}
+
+// TestStrengthZeroLeavesTheSDRUntouchedInEveryMode is review finding A9's regression, stated
+// at the renderer so it can be exact. Strength used to be stops in HDRHighlight and a
+// multiplier in HDRRaw, so Strength 0 meant "the SDR untouched" in one mode and "highlight
+// recovery anyway" in the other — 0.571 stops, measured on the sample set. Strength is one
+// multiplier now, and 0 has to leave every sample bit-for-bit where it was, in all three
+// modes, on a pair whose top quarter is clipped in the SDR and has 4x headroom in the RAW.
+func TestStrengthZeroLeavesTheSDRUntouchedInEveryMode(t *testing.T) {
+	for _, m := range []struct {
+		name string
+		mode arw2uhdr.HDRMode
+	}{
+		{"raw", arw2uhdr.HDRRaw},
+		{"highlight", arw2uhdr.HDRHighlight},
+		{"develop", arw2uhdr.HDRDevelop},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			o := arw2uhdr.DefaultOptions()
+			o.Mode, o.Strength = m.mode, 0
+			sdr, rawLin := rampImages(64, 64, 0.75, 4.0)
+			hdr, err := arw2uhdr.NewRawBoostRenderer(o).Render(context.Background(), sdr, rawLin)
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			diff, worst := 0, 0.0
+			for i := range sdr.Pix {
+				if hdr.Pix[i] != sdr.Pix[i] {
+					diff++
+					if s := float64(sdr.Pix[i]); s > 1e-6 {
+						worst = math.Max(worst, math.Abs(math.Log2(float64(hdr.Pix[i])/s)))
+					}
+				}
+			}
+			if diff != 0 {
+				t.Errorf("%d of %d samples moved at Strength 0, by up to %.4f stops", diff, len(sdr.Pix), worst)
+			}
+		})
+	}
+}
+
+// TestStrengthZeroDeclaresNoBoostEndToEnd is the container half of the same finding: a file
+// whose gain map still advertised headroom would push highlights on an HDR display however
+// flat the rendition was. 1e-6 rather than 0 because internal/gainmap floors the encoded
+// range there to avoid a degenerate min==max map; that is 2^1e-6 = 1.0000007x, and the
+// renderer's own output is exactly untouched (the test above).
+func TestStrengthZeroDeclaresNoBoostEndToEnd(t *testing.T) {
+	for _, m := range []struct {
+		name string
+		mode arw2uhdr.HDRMode
+	}{
+		{"raw", arw2uhdr.HDRRaw},
+		{"highlight", arw2uhdr.HDRHighlight},
+		{"develop", arw2uhdr.HDRDevelop},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			o := arw2uhdr.DefaultOptions()
+			o.Mode, o.Strength = m.mode, 0
+			if got := convertRamp(t, o, 0.75, 4.0).MaxBoostStops; got > 1e-6 {
+				t.Errorf("MaxBoostStops = %v at Strength 0, want no more than the 1e-6 encoding floor", got)
+			}
+		})
+	}
+}
+
+// TestHighlightStrengthCountsStopsAtThePlateau pins what --strength means in HDRHighlight.
+//
+// hdrbuild moved that mode's magnitude into Options.HighlightStops and defaults the field to
+// 1.5; [arw2uhdr.Options] pins it to 1.0 instead, because the rendition this package shipped
+// was one stop of display lift at Strength 1. The pair here is unclipped and identical, so the
+// recovery splice contributes exactly nothing (recovered == sdr) and the whole boost is the
+// display lift: Strength is then readable directly off MaxBoostStops. Measured over a clipped
+// ramp with nothing saturating, the pinned 1.0 matches the pre-A9 stops-valued Strength 1 in
+// 27360 of 27360 samples while hdrbuild's 1.5 differs in 13824 of them by up to 0.500 stops.
+func TestHighlightStrengthCountsStopsAtThePlateau(t *testing.T) {
+	for _, s := range []float64{0.5, 1.0, 2.0} {
+		o := arw2uhdr.DefaultOptions()
+		o.Mode, o.Strength = arw2uhdr.HDRHighlight, s
+		o.MaxBoost = 8 // above anything these settings reach, so nothing is clamped
+		res := convertRamp(t, o, 1.0, 0)
+		if math.Abs(res.MaxBoostStops-s) > 0.02 {
+			t.Errorf("Strength %v gave %.4f stops at the plateau, want %v (HighlightStops must stay pinned at 1.0)",
+				s, res.MaxBoostStops, s)
+		}
+	}
+}

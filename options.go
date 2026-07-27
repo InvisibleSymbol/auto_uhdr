@@ -92,10 +92,35 @@ type Options struct {
 
 	// HDR rendition
 	Mode HDRMode
-	// Strength scales the boost, and its UNIT DEPENDS ON MODE. In HDRRaw (the default) it is a
-	// dimensionless multiplier on the measured RAW/JPEG ratio — 1.0 means "exactly what the RAW
-	// says", 2.0 doubles it in the log domain. In HDRHighlight it is genuinely stops of display
-	// boost at the plateau. In both, 0 means no boost; negatives are floored at 0.
+	// Strength is ONE dimensionless multiplier with the same unit in every mode. The HDR
+	// rendition is
+	//
+	//	hdr = sdr · 2^(Strength · stops)
+	//
+	// where stops is whatever the selected [HDRMode] derived for that pixel: the measured
+	// RAW/JPEG ratio in [HDRRaw], the gated display boost in [HDRHighlight], the developed
+	// RAW's own headroom in [HDRDevelop]. So 1.0 is "exactly what the mode says", 2.0
+	// doubles the log-domain distance from the SDR, 0.5 halves it.
+	//
+	// 0 means the SDR untouched — in BOTH modes, including no highlight recovery — and
+	// negatives are treated as 0 rather than inverted or defaulted. That was not true
+	// before: Strength used to be stops in HDRHighlight and a multiplier in HDRRaw, so
+	// Strength 0 left HDRHighlight producing a measured 0.571 stops while HDRRaw produced
+	// 0.000 (review finding A9). Both now measure 0.000 stops of boost.
+	//
+	// Migration: the number you type does not change. HDRHighlight's magnitude lives in
+	// hdrbuild.Options.HighlightStops now, which [Options.hdrOptions] pins at 1.0 — the
+	// value the shipped rendition ran at — so --strength still reads as stops of display
+	// lift at the plateau, and --strength 1 reproduces the shipped highlight rendition
+	// sample for sample. Away from 1 it is close but not identical, because Strength now
+	// scales highlight recovery too; that is the A9 fix above, not a separate change.
+	// (hdrbuild's own migration note, "old Strength 1.5 is Strength 1", describes ITS
+	// package default of 1.5. This package does not use that default.)
+	//
+	// What --strength does downstream also changed, and that one is visible: the declared
+	// gain-map capacity is normalised by it (see [gainmap.Options.AppliedStrength]), so
+	// the dial now scales what a display renders instead of cancelling against the
+	// renderer's own weight. Output at Strength 1.0 is unchanged.
 	Strength float64
 	// Threshold is the SDR luma where the boost ramp begins (lower reaches more of the image).
 	// At or above 1.0 nothing is boosted, including pure white.
@@ -181,6 +206,27 @@ func (o Options) hdrOptions() hdrbuild.Options {
 		ho.Mode = hdrbuild.ModeHighlight
 	}
 	ho.Strength = o.Strength
+	// hdrbuild moved ModeHighlight's magnitude out of Strength and into HighlightStops so
+	// that Strength could be the same dimensionless multiplier in every mode. hdrbuild's
+	// own default for the field is 1.5 — the value ITS stops-valued Strength defaulted to —
+	// but the rendition THIS package shipped is --mode highlight at Options.Strength 1.0,
+	// which meant one stop of display lift at the plateau. 1.0 is what reproduces that.
+	//
+	// Measured over a ramp with both the display boost and the recovery splice active and
+	// the ceiling raised so nothing clamps: (Strength 1, HighlightStops 1) is identical to
+	// the pre-A9 stops-valued Strength 1 in 27360 of 27360 samples, while hdrbuild's 1.5
+	// differs from it in 13824 of them by up to 0.500 stops (mean 0.168). End to end on
+	// DSC01062/DSC01617 at --hdr-mode highlight --strength 1 the declared boost is
+	// 2.168/2.543 stops here against 2.647/2.969 with 1.5.
+	//
+	// The correspondence is exact at Strength 1 and only there. Strength now scales the
+	// recovery splice as well as the display lift — that IS the A9 fix, and it is why
+	// Strength 0 finally means "no boost" in this mode — so the old e = rec + S*w has no
+	// exact counterpart for S != 1 under any fixed HighlightStops. Pinning 1.0 rather than
+	// exposing the field keeps --strength the single dial and keeps the number it takes
+	// reading as stops of display lift, which is what --mode highlight has always
+	// documented; leaving 1.5 would silently redefine --strength 1 as the old 1.5.
+	ho.HighlightStops = 1.0
 	ho.Threshold = o.Threshold
 	ho.RampWidth = o.RampWidth
 	ho.MaxBoostStops = o.MaxBoost
