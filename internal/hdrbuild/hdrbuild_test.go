@@ -58,12 +58,22 @@ func TestGoldenCurveV10(t *testing.T) {
 	if k != [3]float64{1, 1, 1} {
 		t.Fatalf("anchor gains drifted for raw==sdr in the midtones: %v", k)
 	}
+	// v11 regenerated deliberately. Two changes moved these numbers, both in the clipped block
+	// (x >= 214) and nowhere else:
+	//
+	//   - The recovery gain now goes through gainLog2, so it carries that function's logEps
+	//     floor. Worth 4e-5 relative (x=232: 5.308692 -> 5.308450) and it buys the recovery
+	//     path the same NaN guard every other gain in the package already had.
+	//   - MaxBoostStops now limits the TOTAL boost instead of only the display lift, so x=253
+	//     — which asked for 1.537 stops of recovery plus 1.5 of lift = 3.037, past the 3.0
+	//     ceiling — is cut to exactly 3.0 before the shoulder: 7.200730 -> 7.126116, i.e.
+	//     0.015 stops of final value.
 	golden := []struct {
 		x    int
 		want float32
 	}{
 		{25, 0.098039}, {76, 0.298039}, {128, 0.951051}, {166, 1.841251},
-		{213, 2.362569}, {220, 3.656259}, {232, 5.308692}, {253, 7.200730},
+		{213, 2.362569}, {220, 3.656177}, {232, 5.308450}, {253, 7.126116},
 	}
 	for _, g := range golden {
 		got := hdr.Pix[g.x*3]
@@ -190,8 +200,8 @@ func TestComputeRejectsMismatchedDimensions(t *testing.T) {
 		name     string
 		sdr, raw *imaging.Image
 	}{
-		// All-white SDR is deliberate: anchorGains skips pixels outside 0.12..0.90 luma, so it
-		// never touches the RAW here and the out-of-range read happens in the parallel loop.
+		// All-white SDR is deliberate: fitAnchor drops clipped pixels, so it never touches
+		// the RAW here and the out-of-range read happens in the parallel loop.
 		{"raw smaller, white sdr", fill(imaging.New(64, 64), 1.0), fill(imaging.New(32, 32), 1.0)},
 		{"raw smaller, mid sdr", fill(imaging.New(64, 64), 0.5), fill(imaging.New(32, 32), 0.5)},
 		{"raw bigger", fill(imaging.New(32, 32), 0.5), fill(imaging.New(64, 64), 0.5)},
@@ -335,8 +345,8 @@ func TestGainLog2RejectsBadSamples(t *testing.T) {
 
 // rawBoostScene builds a scene with a stable midtone anchor (raw==sdr there, so k≈1) plus one
 // clipped highlight where the RAW retains headroom. A uniform image is useless for testing
-// ModeRawBoost: every pixel lands inside anchorGains' 0.12..0.90 window, so k absorbs the whole
-// ratio and the measured boost is always zero.
+// ModeRawBoost: every pixel lands in the same tone bin, so the anchor absorbs the whole ratio
+// and the measured boost is always zero.
 func rawBoostScene() (sdr, raw *imaging.Image, clipped int) {
 	const W, H = 8, 6
 	sdr, raw = imaging.New(W, H), imaging.New(W, H)
@@ -403,7 +413,11 @@ func TestRawBoostNegativeStrengthIsZeroNotDefault(t *testing.T) {
 // everything.
 func TestZeroRampWidthIsAHardStepNotADefault(t *testing.T) {
 	o := DefaultOptions()
-	o.Strength = 2
+	// 2 stops at the plateau. This used to be written Strength: 2 — that spelling now means
+	// "twice HighlightStops", i.e. 3 stops, which is the A9 unit change and not what this test
+	// is about.
+	o.HighlightStops = 2
+	o.Strength = 1
 	o.Threshold = 0.5
 	o.RampWidth = 0
 
