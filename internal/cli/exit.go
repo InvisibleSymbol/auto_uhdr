@@ -1,6 +1,16 @@
-// Package cli implements the arw2uhdr command-line front end. Each command is a
-// Run* function returning an error; an *ExitError carries the process exit code.
-// Keeping the logic here (rather than in package main) makes it unit-testable.
+// Package cli implements the arw2uhdr command-line front end. Each command is a run*
+// function returning an error; an *ExitError carries the process exit code. Keeping the
+// logic here (rather than in package main) makes it unit-testable.
+//
+// Four things are exported, and each has a caller outside the package: [Dispatch] and
+// [ExitError]/[ExitCode] for cmd/arw2uhdr, and [RegisterConvertFlags] for tools/showcase,
+// which offers the same conversion knobs and must not redefine them. The commands
+// themselves are not exported — routing to them is Dispatch's job, and an exported
+// RunConvert only invited a second front end that skipped it.
+//
+// The vocabulary those flags accept — the spellings, their defaults and how each resolves
+// onto the pipeline's stage options — lives in internal/opts, shared with the diagnostic
+// commands under tools/ so the two cannot disagree about what `--hdr-mode raw` means.
 package cli
 
 import (

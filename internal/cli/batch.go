@@ -15,10 +15,10 @@ import (
 	"github.com/invis/arw2uhdr"
 )
 
-// RunBatch implements `arw2uhdr batch`: convert every paired ARW found under the
+// runBatch implements `arw2uhdr batch`: convert every paired ARW found under the
 // given directories/files, with a bounded worker pool. Failures are logged, not
 // fatal; a summary is printed and a non-zero code returned if any pair failed.
-func RunBatch(args []string) error {
+func runBatch(args []string) error {
 	fs := flag.NewFlagSet("batch", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var cf convertFlags
@@ -66,7 +66,25 @@ func RunBatch(args []string) error {
 
 	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, *jobs, *skip)
 	fmt.Printf("batch: done (%s)\n", tally.summary())
+	warnBatchCompat(tally.sample)
 	return tally.exit()
+}
+
+// warnBatchCompat prints the gain-map compatibility warning once for the whole run.
+//
+// Once, not once per pair: every pair in a batch is converted with the same Options, so the
+// answer is the same for all of them, and repeating a five-line warning 200 times would bury
+// the per-file failures it sits next to. The file it inspects is the tally's sample.
+func warnBatchCompat(sample string) {
+	if sample == "" {
+		return // nothing converted, so there is no output to judge
+	}
+	c, err := compatOf(sample)
+	if err != nil {
+		warnCompatUnreadable(sample, err)
+		return
+	}
+	warnCompat(c)
 }
 
 // pairConverter is the slice of *arw2uhdr.Converter that the batch worker pool actually uses.
@@ -84,6 +102,11 @@ type batchTally struct {
 	skipped   int // -skip-existing found the output already there
 	abandoned int // never started: the context was cancelled before we got to it
 	code      ExitCode
+
+	// sample is one successfully written output, used for the run's single gain-map
+	// compatibility check. It is the lowest path rather than whichever worker finished
+	// first, so a batch reports the same thing on every run.
+	sample string
 }
 
 // runBatchPairs converts pairs with a bounded worker pool and tallies the outcomes.
@@ -121,6 +144,9 @@ func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Inp
 				return
 			}
 			t.ok++
+			if t.sample == "" || res.Output < t.sample {
+				t.sample = res.Output
+			}
 			fmt.Printf("OK    %s -> %s (%.1fs)\n", filepath.Base(in.ARW), filepath.Base(res.Output), float64(res.ElapsedMs)/1000)
 		}(in)
 	}

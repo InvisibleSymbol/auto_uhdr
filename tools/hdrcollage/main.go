@@ -22,11 +22,11 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 // minimal 5x7 bitmap font (low 5 bits per row) for digits and a few label chars.
@@ -123,16 +123,16 @@ func main() {
 	}
 	arw, jpgPath, outPath := args[0], args[1], args[2]
 
-	mode, err := toolopts.ParseMode(cfg.mode)
+	mode, err := opts.Modes.Parse(cfg.mode)
 	must(err, "mode")
 	shipped.Mode = mode
 
-	o := toolopts.Raw(shipped)
+	o := opts.Raw(shipped)
 	img, _, err := raw.Decode(arw, o)
 	must(err, "decode")
 	cp, err := sonylens.ReadARW(arw)
 	must(err, "params")
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpgIm, err := imaging.LoadImage(jpgPath)
 	must(err, "load jpeg")
 	sdrLinFull := linearize(jpgIm)
@@ -163,17 +163,17 @@ func main() {
 	for i, tl := range tiles {
 		o := shipped
 		o.Strength, o.Threshold = tl.str, tl.thr
-		hdr, _ := hdrbuild.Build(sdrT, rawT, toolopts.HDRBuild(o))
+		hdr, _ := hdrbuild.Build(sdrT, rawT, opts.HDRBuild(o))
 		x0, y0 := g.origin(i)
 		blit(hdrGrid, hdr, x0, y0)
 	}
 
-	gmOpt := toolopts.GainMap(shipped)
+	gmOpt := opts.GainMap(shipped)
 	gm, meta, err := gainmap.Compute(sdrGrid, hdrGrid, gmOpt)
 	must(err, "gainmap")
 	base, err := jpegBytes(baseDisp, 92)
 	must(err, "jpeg")
-	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(shipped))
+	uhdr, err := ultrahdr.Encode(base, gm, meta, opts.Encode(shipped))
 	must(err, "encode")
 	must(os.WriteFile(outPath, uhdr, 0644), "write")
 	fmt.Printf("wrote %s  %dx%d  %d tiles  maxBoost=%.2f stops  %d KB\n",
@@ -192,7 +192,7 @@ type config struct {
 
 func defaultConfig(shipped arw2uhdr.Options) config {
 	return config{
-		mode:     "raw",
+		mode:     opts.Modes.Name(shipped.Mode),
 		strength: shipped.Strength,
 		thrSpec:  "0.65,0.45,0.30,0.15",
 		tileW:    1000,

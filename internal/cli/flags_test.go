@@ -6,6 +6,9 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/opts"
 )
 
 // parseOptsErr parses args into convertFlags and resolves them, returning the resolve error.
@@ -96,7 +99,7 @@ func TestNumericFlagRangesAccepted(t *testing.T) {
 // TestBatchJobsRange pins -j, which batch used to fold into max(*jobs, 1).
 func TestBatchJobsRange(t *testing.T) {
 	for _, arg := range []string{"-j=0", "-j=-1", "-j=100000"} {
-		err := RunBatch([]string{arg, t.TempDir()})
+		err := runBatch([]string{arg, t.TempDir()})
 		var ee *ExitError
 		if !errors.As(err, &ee) || ee.Code != ExitUsage {
 			t.Errorf("batch %s: got %v, want a usage ExitError", arg, err)
@@ -174,5 +177,108 @@ func TestNoOpFlagWarningsOnlyWhenExplicit(t *testing.T) {
 	}
 	if buf3.String() != "" {
 		t.Errorf("flags that do take effect warned: %q", buf3.String())
+	}
+}
+
+// The enum flags used to carry their own copy of every accepted spelling: a switch in
+// options(), a default string in register(), and the alternatives in the help text and in
+// the rejection message — four places per flag, none of them checked against the library.
+// They now read internal/opts, which the tools under tools/ read too. These tests pin that
+// wiring, so a reintroduced literal fails here rather than in a user's output six months on.
+
+// enumFlags is every flag whose value is a spelling from a shared vocabulary table. spell
+// reads the resolved option back out through that same table, so a test can compare what
+// the flag produced against what was typed without naming any value itself.
+var enumFlags = []struct {
+	flag  string
+	list  string
+	names []string
+	spell func(arw2uhdr.Options) string
+}{
+	{"hdr-mode", opts.Modes.List(), spellings(opts.Modes),
+		func(o arw2uhdr.Options) string { return opts.Modes.Name(o.Mode) }},
+	{"gainmap", opts.GainMaps.List(), spellings(opts.GainMaps),
+		func(o arw2uhdr.Options) string { return opts.GainMaps.Name(o.GainMap) }},
+	{"demosaic", opts.Demosaics.List(), spellings(opts.Demosaics),
+		func(o arw2uhdr.Options) string { return opts.Demosaics.Name(o.Demosaic) }},
+	{"lens", opts.Lenses.List(), spellings(opts.Lenses),
+		func(o arw2uhdr.Options) string { return opts.Lenses.Name(o.Lens) }},
+}
+
+func spellings[T comparable](n opts.Names[T]) []string {
+	out := make([]string, 0, len(n.Values()))
+	for _, v := range n.Values() {
+		out = append(out, n.Name(v))
+	}
+	return out
+}
+
+// registered returns the flag as the CLI defines it, so the test reads the same default
+// string and help text the user sees.
+func registered(t *testing.T, name string) *flag.Flag {
+	t.Helper()
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var cf convertFlags
+	cf.register(fs)
+	f := fs.Lookup(name)
+	if f == nil {
+		t.Fatalf("--%s is not registered", name)
+	}
+	return f
+}
+
+// A flag's default value and its help text both come from the table, so neither can
+// advertise something the library does not ship. --hdr-mode defaulting to "highlight" long
+// after raw-boost shipped is the failure this prevents.
+func TestEnumFlagDefaultsComeFromTheSharedTables(t *testing.T) {
+	def := arw2uhdr.DefaultOptions()
+	for _, ef := range enumFlags {
+		f := registered(t, ef.flag)
+		if want := ef.spell(def); f.DefValue != want {
+			t.Errorf("--%s defaults to %q, but DefaultOptions() selects %q", ef.flag, f.DefValue, want)
+		}
+		if !strings.Contains(f.Usage, ef.list) {
+			t.Errorf("--%s help %q does not list the table's spellings %q", ef.flag, f.Usage, ef.list)
+		}
+		// Parsing nothing must reproduce the default, i.e. the default string is one the
+		// flag itself accepts.
+		o, err := parseOpts(t)
+		if err != nil {
+			t.Fatalf("defaults rejected: %v", err)
+		}
+		if got := ef.spell(o); got != f.DefValue {
+			t.Errorf("--%s unset resolved to %q, but the flag says its default is %q", ef.flag, got, f.DefValue)
+		}
+	}
+}
+
+// Every spelling the shared table accepts is accepted by the flag and lands on the value
+// the table names, and nothing else is accepted at all.
+func TestEnumFlagsAcceptExactlyTheTableSpellings(t *testing.T) {
+	for _, ef := range enumFlags {
+		for _, name := range ef.names {
+			o, err := parseOpts(t, "-"+ef.flag, name)
+			if err != nil {
+				t.Errorf("--%s %s rejected: %v", ef.flag, name, err)
+				continue
+			}
+			if got := ef.spell(o); got != name {
+				t.Errorf("--%s %s resolved to %q", ef.flag, name, got)
+			}
+		}
+		for _, bad := range []string{"nonsense", strings.ToUpper(ef.names[0]), ""} {
+			err := parseOptsErr(t, "-"+ef.flag, bad)
+			var ee *ExitError
+			if !errors.As(err, &ee) || ee.Code != ExitUsage {
+				t.Errorf("--%s %q: got %v, want a usage ExitError", ef.flag, bad, err)
+				continue
+			}
+			// The rejection has to list the alternatives, and list them from the table:
+			// the old messages spelled their own, and --demosaic's listed none at all.
+			if !strings.Contains(ee.Message, ef.list) {
+				t.Errorf("--%s %q: message %q does not offer %q", ef.flag, bad, ee.Message, ef.list)
+			}
+		}
 	}
 }

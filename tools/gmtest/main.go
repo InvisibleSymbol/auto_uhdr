@@ -20,16 +20,16 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
 	shipped := arw2uhdr.DefaultOptions()
-	mode := flag.String("mode", "raw", "HDR mode: "+toolopts.ModeNames)
+	mode := flag.String("mode", opts.Modes.Name(shipped.Mode), "HDR mode: "+opts.Modes.List())
 	strength := flag.Float64("strength", shipped.Strength, "HDR boost strength (raw mode: multiplier on the measured RAW gain)")
 	threshold := flag.Float64("threshold", shipped.Threshold, "HDR boost threshold (lower reaches more of the image)")
 	maxboost := flag.Float64("maxboost", shipped.MaxBoost, "hard ceiling on boost (stops)")
@@ -46,19 +46,19 @@ func main() {
 	}
 	arw, jpgPath, prefix := flag.Arg(0), flag.Arg(1), flag.Arg(2)
 
-	hdrMode, err := toolopts.ParseMode(*mode)
+	hdrMode, err := opts.Modes.Parse(*mode)
 	must(err, "mode")
 	shipped.Mode = hdrMode
 	shipped.MaxBoost, shipped.GainMapQuality = *maxboost, *gmquality
 	// -gmscale is applied per encode below; the visualization maps stay full-res.
 
 	// --- pipeline up to the aligned linear RAW (done once) ---
-	ro := toolopts.Raw(shipped)
+	ro := opts.Raw(shipped)
 	img, meta, err := raw.Decode(arw, ro)
 	must(err, "decode")
 	cp, err := sonylens.ReadARW(arw)
 	must(err, "params")
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(jpgPath)
 	must(err, "load jpeg")
 	sdrLin := linearize(jpg)
@@ -71,7 +71,7 @@ func main() {
 	buildOpts := func(s float64) hdrbuild.Options {
 		o := shipped
 		o.Strength, o.Threshold = s, *threshold
-		b := toolopts.HDRBuild(o)
+		b := opts.HDRBuild(o)
 		if *blurfrac >= 0 {
 			b.BlurFrac = *blurfrac
 		}
@@ -130,18 +130,21 @@ func main() {
 
 	baseBytes, err := os.ReadFile(jpgPath)
 	must(err, "read base jpeg")
-	writeUHDR := func(multi bool, suffix string) {
-		go4 := gmOpts(shipped, multi)
+	// Both gain-map kinds, each named after the --gainmap value that would reproduce it, so
+	// the suffix on the file is a word the CLI actually accepts.
+	writeUHDR := func(m arw2uhdr.GainMapMode) {
+		suffix := opts.GainMaps.Name(m)
+		go4 := gmOpts(shipped, m == arw2uhdr.GainMapRGB)
 		go4.ScaleFactor = *gmscale
 		g4, m4, err := gainmap.Compute(sdrLin, hdr, go4)
 		must(err, "gm encode")
-		out, err := ultrahdr.Encode(baseBytes, g4, m4, toolopts.Encode(shipped))
+		out, err := ultrahdr.Encode(baseBytes, g4, m4, opts.Encode(shipped))
 		must(err, "encode")
 		must(os.WriteFile(prefix+"_ultrahdr_"+suffix+".jpg", out, 0644), "write")
 		fmt.Printf("wrote %s_ultrahdr_%s.jpg (%d KB, gmscale=%d q=%d)\n", prefix, suffix, len(out)/1024, *gmscale, *gmquality)
 	}
-	writeUHDR(false, "single")
-	writeUHDR(true, "rgb")
+	writeUHDR(arw2uhdr.GainMapLuminance)
+	writeUHDR(arw2uhdr.GainMapRGB)
 }
 
 // parseFloats reads a comma-separated sweep spec. A token that is not a number is
@@ -180,7 +183,7 @@ func coverage(gm *gainmap.GainMap, m gainmap.Metadata) float64 {
 // gmOpts is the shipped gain-map configuration with only the single/RGB choice
 // overridden, so the two written maps differ in channel count and nothing else.
 func gmOpts(o arw2uhdr.Options, multi bool) gainmap.Options {
-	g := toolopts.GainMap(o)
+	g := opts.GainMap(o)
 	g.MultiChannel = multi
 	return g
 }

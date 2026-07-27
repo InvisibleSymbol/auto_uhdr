@@ -41,11 +41,11 @@ import (
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 // Layout dimensions, scaled from -scale in main. rowLabels drives both the drawn
@@ -73,7 +73,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: showcase [convert flags] [-scale s] [-peak p] [-white w] [-agg a] <dir> <out.jpg>")
 		os.Exit(2)
 	}
-	opts, err := resolveConvert()
+	shipped, err := resolveConvert()
 	must(err)
 	applyScale(*scale)
 	tone := toneParams{peakPct: *peakPct, white: *white, agg: *agg}
@@ -97,7 +97,7 @@ func main() {
 	all := make([]tiles, n)
 	for col, pr := range pairs {
 		fmt.Printf("[%d/%d] %s\n", col+1, n, filepath.Base(pr.arw))
-		t := process(pr, tone, opts)
+		t := process(pr, tone, shipped)
 		all[col] = t
 		x := colX(col)
 		// SDR base: row1 SDR, row2 gain map, row3 SDR (same base), row4 exposed.
@@ -128,13 +128,13 @@ func main() {
 	// itself dictates — full res and per-channel so a tile's gain never bins or bleeds
 	// into its neighbour or the gutter, and no highlight neutralization, which is a
 	// per-photo colour decision that has no meaning across a composited grid.
-	gmo := toolopts.GainMap(opts)
+	gmo := opts.GainMap(shipped)
 	gmo.MultiChannel = true
 	gmo.ScaleFactor = 1
 	gmo.NeutralizeHighlights = false
 	gm, meta, err := gainmap.Compute(sdrGridLin, hdrLin, gmo)
 	must(err)
-	uhdr, err := ultrahdr.Encode(base, gm, meta, toolopts.Encode(opts))
+	uhdr, err := ultrahdr.Encode(base, gm, meta, opts.Encode(shipped))
 	must(err)
 	must(os.WriteFile(out, uhdr, 0o644))
 	if err := ultrahdr.Verify(uhdr); err != nil {
@@ -149,12 +149,12 @@ type tiles struct {
 
 type toneParams struct{ peakPct, white, agg float64 }
 
-func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
+func process(pr pair, tone toneParams, shipped arw2uhdr.Options) tiles {
 	ctx := context.Background()
-	conv := arw2uhdr.New(opts) // configured stages: corrector (lens), renderer (all HDR dials)
+	conv := arw2uhdr.New(shipped) // configured stages: corrector (lens), renderer (all HDR dials)
 
 	// The library's own decode setup (honours --demosaic), only half-size for speed.
-	ro := toolopts.Raw(opts)
+	ro := opts.Raw(shipped)
 	ro.HalfSize = true
 	img, _, err := raw.Decode(pr.arw, ro)
 	must(err)
@@ -176,7 +176,7 @@ func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
 		sdrLin.Pix[i] = color.SRGBDecode(jpg.Pix[i])
 	}
 	rawA := warped.Resize(jpg.W, jpg.H)
-	if opts.Register {
+	if shipped.Register {
 		aff := register.Estimate(jpg, rawA, register.Options{})
 		rawA = aff.Apply(rawA, jpg.W, jpg.H)
 	}
@@ -184,7 +184,7 @@ func process(pr pair, tone toneParams, opts arw2uhdr.Options) tiles {
 	hdr, err := conv.Renderer.Render(ctx, sdrLin, rawA) // --hdr-mode, --strength, --raw-lift, …
 	must(err)
 
-	gmo := toolopts.GainMap(opts)
+	gmo := opts.GainMap(shipped)
 	gmo.ScaleFactor = 1 // full-res for the viz row
 	gmViz, _, err := gainmap.Compute(sdrLin, hdr, gmo)
 	must(err)

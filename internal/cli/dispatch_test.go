@@ -103,8 +103,8 @@ func TestLooksLikeConvertInvocation(t *testing.T) {
 		{[]string{"bareword"}, false}, // same name, not in the working directory
 	}
 	for _, tc := range cases {
-		if got := LooksLikeConvertInvocation(tc.args); got != tc.want {
-			t.Errorf("LooksLikeConvertInvocation(%q) = %v, want %v", tc.args, got, tc.want)
+		if got := looksLikeConvertInvocation(tc.args); got != tc.want {
+			t.Errorf("looksLikeConvertInvocation(%q) = %v, want %v", tc.args, got, tc.want)
 		}
 	}
 }

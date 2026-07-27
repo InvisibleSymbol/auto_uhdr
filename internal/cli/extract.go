@@ -16,11 +16,11 @@ import (
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
-// RunExtractGainMap implements `arw2uhdr extract-gainmap`: it pulls the appended
+// runExtractGainMap implements `arw2uhdr extract-gainmap`: it pulls the appended
 // gain-map JPEG out of an Ultra HDR file. With -lift it decodes and gamma-brightens
 // the map (whose values sit near zero and would otherwise render nearly black) and
 // writes a PNG for viewing.
-func RunExtractGainMap(args []string) error {
+func runExtractGainMap(args []string) error {
 	fs := flag.NewFlagSet("extract-gainmap", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	out := fs.String("o", "", "output path (default: <input>_gainmap.jpg, or .png with -lift)")

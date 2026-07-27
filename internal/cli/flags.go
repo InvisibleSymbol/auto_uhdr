@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/opts"
 )
 
 // Numeric flag bounds. Every one is derived from what the pipeline actually does with the
@@ -111,21 +112,25 @@ func RegisterConvertFlags(fs *flag.FlagSet) func() (arw2uhdr.Options, error) {
 	return c.options
 }
 
+// The enum flags take their default value, their default's spelling and their list of
+// alternatives from the shared tables in internal/opts, so `--hdr-mode` cannot advertise a
+// default the library does not ship, and a spelling the CLI accepts cannot be one a tool
+// under tools/ rejects. Only the prose after the list is this package's own.
 func (c *convertFlags) register(fs *flag.FlagSet) {
 	c.fs = fs
 	d := arw2uhdr.DefaultOptions()
-	fs.StringVar(&c.hdrMode, "hdr-mode", "raw", "raw | highlight | develop")
+	fs.StringVar(&c.hdrMode, "hdr-mode", opts.Modes.Name(d.Mode), opts.Modes.List())
 	fs.Float64Var(&c.strength, "strength", d.Strength,
 		"boost scale; raw mode: multiplier on the measured RAW/JPEG gain (1 = as measured), highlight mode: stops at the plateau. 0 = no boost in both")
 	fs.Float64Var(&c.threshold, "threshold", d.Threshold, "SDR luma where the boost ramp begins (lower = more of the image)")
 	fs.Float64Var(&c.rampWidth, "ramp-width", d.RampWidth, "luma span over which the boost reaches full strength")
 	fs.Float64Var(&c.maxBoost, "max-boost", d.MaxBoost, "ceiling on total boost, stops (soft shoulder)")
-	fs.StringVar(&c.gainmap, "gainmap", "rgb", "single | rgb (per-channel colour gain map)")
+	fs.StringVar(&c.gainmap, "gainmap", opts.GainMaps.Name(d.GainMap), opts.GainMaps.List()+" (rgb is a per-channel colour gain map)")
 	fs.IntVar(&c.gmQuality, "gainmap-quality", d.GainMapQuality, "gain map JPEG quality 1-100")
 	fs.IntVar(&c.gmScale, "gainmap-scale", d.GainMapScale, "gain map downsample factor per dimension (1 = full res)")
 	fs.BoolVar(&c.neutralize, "neutralize", false, "neutralize per-channel colour in clipped highlights (RGB gain map)")
-	fs.StringVar(&c.demosaic, "demosaic", "ahd", "ahd | dcb | dht | vng | ppg | linear")
-	fs.StringVar(&c.lens, "lens", "distortion+ca", "distortion+ca | distortion | off")
+	fs.StringVar(&c.demosaic, "demosaic", opts.Demosaics.Name(d.Demosaic), opts.Demosaics.List())
+	fs.StringVar(&c.lens, "lens", opts.Lenses.Name(d.Lens), opts.Lenses.List())
 	fs.BoolVar(&c.vignetting, "vignetting", false, "apply experimental radial vignetting correction")
 	fs.BoolVar(&c.noRegister, "no-register", false, "skip residual registration (debug)")
 	fs.Float64Var(&c.chroma, "chroma", d.Chroma, "raw mode RGB gain saturation 0..1 (0 = neutral, 1 = full per-channel)")
@@ -206,6 +211,20 @@ func (c *convertFlags) validateRanges() error {
 	return nil
 }
 
+// parseEnum resolves one enum flag against its shared vocabulary table.
+//
+// The table's own error names the option in prose ("unknown hdr mode ..."), which is right
+// for a tool that parses a value from somewhere other than a flag; on a command line the
+// flag is the thing to name. So this restates that part rather than stacking the two — but
+// the accepted spellings still come from the table and are written down nowhere else.
+func parseEnum[T comparable](name string, table opts.Names[T], v string) (T, error) {
+	got, err := table.Parse(v)
+	if err != nil {
+		return got, usageErr("unknown --%s %q (%s)", name, v, table.List())
+	}
+	return got, nil
+}
+
 func (c *convertFlags) options() (arw2uhdr.Options, error) {
 	o := arw2uhdr.DefaultOptions()
 
@@ -213,54 +232,22 @@ func (c *convertFlags) options() (arw2uhdr.Options, error) {
 		return o, err
 	}
 
-	switch c.hdrMode {
-	case "raw":
-		o.Mode = arw2uhdr.HDRRaw
-	case "highlight":
-		o.Mode = arw2uhdr.HDRHighlight
-	case "develop":
-		o.Mode = arw2uhdr.HDRDevelop
-	default:
-		return o, usageErr("unknown --hdr-mode %q (raw|highlight|develop)", c.hdrMode)
+	var err error
+	if o.Mode, err = parseEnum("hdr-mode", opts.Modes, c.hdrMode); err != nil {
+		return o, err
 	}
 	o.Strength, o.Threshold, o.RampWidth, o.MaxBoost = c.strength, c.threshold, c.rampWidth, c.maxBoost
 
-	switch c.gainmap {
-	case "single":
-		o.GainMap = arw2uhdr.GainMapLuminance
-	case "rgb":
-		o.GainMap = arw2uhdr.GainMapRGB
-	default:
-		return o, usageErr("unknown --gainmap %q (single|rgb)", c.gainmap)
+	if o.GainMap, err = parseEnum("gainmap", opts.GainMaps, c.gainmap); err != nil {
+		return o, err
 	}
 	o.GainMapQuality, o.GainMapScale = c.gmQuality, c.gmScale
 
-	switch c.demosaic {
-	case "ahd":
-		o.Demosaic = arw2uhdr.DemosaicAHD
-	case "dcb":
-		o.Demosaic = arw2uhdr.DemosaicDCB
-	case "dht":
-		o.Demosaic = arw2uhdr.DemosaicDHT
-	case "vng":
-		o.Demosaic = arw2uhdr.DemosaicVNG
-	case "ppg":
-		o.Demosaic = arw2uhdr.DemosaicPPG
-	case "linear":
-		o.Demosaic = arw2uhdr.DemosaicLinear
-	default:
-		return o, usageErr("unknown --demosaic %q", c.demosaic)
+	if o.Demosaic, err = parseEnum("demosaic", opts.Demosaics, c.demosaic); err != nil {
+		return o, err
 	}
-
-	switch c.lens {
-	case "distortion+ca":
-		o.Lens = arw2uhdr.LensDistortionCA
-	case "distortion":
-		o.Lens = arw2uhdr.LensDistortion
-	case "off":
-		o.Lens = arw2uhdr.LensOff
-	default:
-		return o, usageErr("unknown --lens %q (distortion+ca|distortion|off)", c.lens)
+	if o.Lens, err = parseEnum("lens", opts.Lenses, c.lens); err != nil {
+		return o, err
 	}
 
 	o.Vignetting = c.vignetting

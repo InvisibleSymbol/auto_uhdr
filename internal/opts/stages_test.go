@@ -1,4 +1,4 @@
-package toolopts
+package opts
 
 import (
 	"testing"
@@ -7,6 +7,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
@@ -21,7 +22,7 @@ func TestHDRBuildShippedDefaultIsRawBoost(t *testing.T) {
 	}
 	if hdrbuild.DefaultOptions().Mode == got.Mode {
 		t.Fatal("hdrbuild.DefaultOptions() now matches the shipped mode; " +
-			"this guard (and the reason toolopts exists) needs revisiting")
+			"this guard (and half the reason this package exists) needs revisiting")
 	}
 }
 
@@ -64,42 +65,16 @@ func TestHDRBuildModeMapping(t *testing.T) {
 		{arw2uhdr.HDRDevelop, hdrbuild.ModeDevelop},
 	}
 	for _, c := range cases {
-		o := arw2uhdr.DefaultOptions()
-		o.Mode = c.in
-		if got := HDRBuild(o).Mode; got != c.want {
+		if got := HDRBuild(withMode(c.in)).Mode; got != c.want {
 			t.Errorf("HDRBuild(mode %v).Mode = %v, want %v", c.in, got, c.want)
 		}
 	}
-}
-
-func TestParseMode(t *testing.T) {
-	cases := []struct {
-		in   string
-		want arw2uhdr.HDRMode
-	}{
-		{"raw", arw2uhdr.HDRRaw},
-		{"highlight", arw2uhdr.HDRHighlight},
-		{"develop", arw2uhdr.HDRDevelop},
-	}
-	for _, c := range cases {
-		got, err := ParseMode(c.in)
-		if err != nil {
-			t.Fatalf("ParseMode(%q): %v", c.in, err)
+	// Every spelling the CLI accepts has to reach a mode the mirror knows; an enum value
+	// with no case in the switch lands on ModeHighlight, silently.
+	for _, m := range Modes.Values() {
+		if m != arw2uhdr.HDRHighlight && HDRBuild(withMode(m)).Mode == hdrbuild.ModeHighlight {
+			t.Errorf("--hdr-mode %q fell through to ModeHighlight", Modes.Name(m))
 		}
-		if got != c.want {
-			t.Errorf("ParseMode(%q) = %v, want %v", c.in, got, c.want)
-		}
-	}
-	// The default spelling must select the shipped mode, so a tool whose -mode flag
-	// defaults to "raw" renders what the product renders.
-	if m, _ := ParseMode("raw"); HDRBuild(withMode(m)).Mode != hdrbuild.ModeRawBoost {
-		t.Error(`ParseMode("raw") no longer resolves to ModeRawBoost`)
-	}
-	if _, err := ParseMode("Raw"); err == nil {
-		t.Error(`ParseMode("Raw") should be rejected, not silently accepted`)
-	}
-	if _, err := ParseMode(""); err == nil {
-		t.Error("ParseMode(\"\") should be rejected")
 	}
 }
 
@@ -123,9 +98,13 @@ func TestRawMirrorsTheLibraryDecodeSetup(t *testing.T) {
 	if got.HalfSize {
 		t.Error("HalfSize = true; the library decodes full size")
 	}
-	// Fields Raw does not touch must keep the raw package's own defaults.
-	if def := raw.DefaultOpts(); got.UseCameraWB != def.UseCameraWB || got.OutputColor != def.OutputColor {
-		t.Error("Raw() perturbed white balance / output colour space")
+	// Fields Raw does not touch must keep the raw package's own defaults — including the
+	// vendor inset crop, which is what aligns the decode with the camera JPEG's coverage.
+	// Restating any of them here would be a second place to update.
+	def := raw.DefaultOpts()
+	def.Linear, def.Highlight, def.Demosaic = got.Linear, got.Highlight, got.Demosaic
+	if got != def {
+		t.Errorf("Raw() changed a field beyond Linear/Highlight/Demosaic:\n got %+v\nwant %+v", got, def)
 	}
 }
 
@@ -155,6 +134,9 @@ func TestLibRawDemosaicMapping(t *testing.T) {
 	if len(seen) != 6 {
 		t.Errorf("mapping collapsed to %d distinct LibRaw ids, want 6", len(seen))
 	}
+	if len(Demosaics.Values()) != 6 {
+		t.Errorf("--demosaic spells %d algorithms but the mapping covers 6", len(Demosaics.Values()))
+	}
 	if Raw(withDemosaic(arw2uhdr.DemosaicDHT)).Demosaic != raw.DemosaicDHT {
 		t.Error("Raw() ignores Options.Demosaic")
 	}
@@ -164,6 +146,36 @@ func withDemosaic(d arw2uhdr.Demosaic) arw2uhdr.Options {
 	o := arw2uhdr.DefaultOptions()
 	o.Demosaic = d
 	return o
+}
+
+func TestWarpFollowsLensAndVignetting(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	got := Warp(o)
+	if got.CropScale != 1.0 {
+		t.Errorf("CropScale = %v, want 1.0 (the corrected frame keeps its full extent)", got.CropScale)
+	}
+	if !got.ApplyCA {
+		t.Error("ApplyCA = false; the shipped default is distortion+ca")
+	}
+	if got.ApplyVignetting {
+		t.Error("ApplyVignetting = true; the shipped default leaves vignetting off")
+	}
+
+	o.Lens = arw2uhdr.LensDistortion
+	if Warp(o).ApplyCA {
+		t.Error("--lens distortion still applied the CA correction")
+	}
+	o.Vignetting = true
+	if !Warp(o).ApplyVignetting {
+		t.Error("--vignetting did not reach the warp config")
+	}
+
+	// LensOff is the case a caller must not read off this config: the library never
+	// constructs the corrector, so an inert-looking WarpConfig is not what disables it.
+	o.Lens = arw2uhdr.LensOff
+	if Warp(o).ApplyCA {
+		t.Error("LensOff produced ApplyCA; the mapping should follow LensDistortionCA only")
+	}
 }
 
 func TestGainMapMirrorsTheShippedMap(t *testing.T) {
@@ -198,6 +210,24 @@ func TestGainMapMirrorsTheShippedMap(t *testing.T) {
 	}
 }
 
+// AppliedStrength is the one field where mirroring the library is a bug in both places:
+// --strength scales the HDR rendition, then the gain map re-derives its own capacity from
+// the result and the extra push cancels out. The library does not set it, so this package
+// does not either — tools must render what ships. This test fails the moment the library
+// wires it up, which is the moment the mirror has to follow.
+func TestGainMapLeavesAppliedStrengthAloneUntilTheLibraryDoes(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	o.Strength = 2.0
+	got, def := GainMap(o).AppliedStrength, gainmap.DefaultOptions().AppliedStrength
+	if got != def {
+		t.Fatalf("AppliedStrength = %v, want gainmap's default %v", got, def)
+	}
+	if got == o.Strength {
+		t.Fatalf("AppliedStrength now equals --strength (%v); if options.go started wiring "+
+			"it, GainMap must too, and this guard should become the opposite assertion", o.Strength)
+	}
+}
+
 func TestEncodeHonoursGainMapQuality(t *testing.T) {
 	o := arw2uhdr.DefaultOptions()
 	if got, want := Encode(o).GainMapQuality, ultrahdr.DefaultOptions().GainMapQuality; got != want {
@@ -211,5 +241,30 @@ func TestEncodeHonoursGainMapQuality(t *testing.T) {
 	o.GainMapQuality = 0
 	if got, want := Encode(o).GainMapQuality, ultrahdr.DefaultOptions().GainMapQuality; got != want {
 		t.Errorf("GainMapQuality 0 gave %d, want the package default %d", got, want)
+	}
+}
+
+// Several tools used to pass sonylens.DefaultWarp() where the library passes warpConfig().
+// The two agree for the shipped defaults, which is why the substitution went unnoticed —
+// but DefaultWarp() is a constant and Warp() is a function of the options, so it answers
+// only for the one configuration. Anything the user asks for is its own answer.
+func TestDefaultWarpAnswersForOneConfigurationOnly(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	if got, pkg := Warp(o), sonylens.DefaultWarp(); got != pkg {
+		t.Errorf("shipped warp %+v no longer matches sonylens.DefaultWarp() %+v; that is "+
+			"allowed, but every tool must now be reading opts.Warp", got, pkg)
+	}
+	for _, c := range []struct {
+		what string
+		set  func(*arw2uhdr.Options)
+	}{
+		{"--lens distortion", func(o *arw2uhdr.Options) { o.Lens = arw2uhdr.LensDistortion }},
+		{"--vignetting", func(o *arw2uhdr.Options) { o.Vignetting = true }},
+	} {
+		mod := arw2uhdr.DefaultOptions()
+		c.set(&mod)
+		if Warp(mod) == sonylens.DefaultWarp() {
+			t.Errorf("%s made no difference against sonylens.DefaultWarp()", c.what)
+		}
 	}
 }

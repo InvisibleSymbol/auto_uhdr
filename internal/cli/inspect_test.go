@@ -43,7 +43,7 @@ func TestInspectMissingFileIsInputError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, args := range [][]string{{tc.path}, {"-json", tc.path}} {
-				err := RunInspect(args)
+				err := runInspect(args)
 				var ee *ExitError
 				if !errors.As(err, &ee) {
 					t.Fatalf("%v: got %v, want an *ExitError", args, err)

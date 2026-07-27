@@ -8,7 +8,7 @@ import (
 
 	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/imaging"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
+	"github.com/invis/arw2uhdr/internal/opts"
 )
 
 func shippedCfg() config { return defaultConfig(arw2uhdr.DefaultOptions()) }
@@ -26,7 +26,7 @@ func TestDefaultConfigTracksTheShippedOptions(t *testing.T) {
 	if cfg.mode != "raw" {
 		t.Errorf("default mode %q, want %q (the shipped mode)", cfg.mode, "raw")
 	}
-	if _, err := toolopts.ParseMode(cfg.mode); err != nil {
+	if _, err := opts.Modes.Parse(cfg.mode); err != nil {
 		t.Errorf("the default mode does not parse: %v", err)
 	}
 	if cfg.tileW <= 0 {

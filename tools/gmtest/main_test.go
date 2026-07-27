@@ -8,7 +8,7 @@ import (
 	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/imaging"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
+	"github.com/invis/arw2uhdr/internal/opts"
 )
 
 func TestSplitCommas(t *testing.T) {
@@ -123,7 +123,7 @@ func TestGmOptsOnlyTogglesTheChannelCount(t *testing.T) {
 		t.Errorf("gmOpts differs in more than MultiChannel:\n single=%+v\n multi =%+v", single, multi)
 	}
 	// And the base must be the shipped configuration.
-	want := toolopts.GainMap(o)
+	want := opts.GainMap(o)
 	want.MultiChannel = true
 	if multi != want {
 		t.Errorf("gmOpts base = %+v, want the shipped %+v", multi, want)

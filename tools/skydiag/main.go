@@ -18,10 +18,10 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
@@ -32,12 +32,12 @@ func main() {
 	arw, jpgPath, out := os.Args[1], os.Args[2], os.Args[3]
 	shipped := arw2uhdr.DefaultOptions()
 
-	ro := toolopts.Raw(shipped)
+	ro := opts.Raw(shipped)
 	img, meta, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
 	must(err)
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(jpgPath)
 	must(err)
 	sdrLin := imaging.New(jpg.W, jpg.H)
@@ -49,10 +49,10 @@ func main() {
 	rawAligned = aff.Apply(rawAligned, jpg.W, jpg.H)
 	fmt.Printf("model=%s orient=%d reg Sx=%.4f Sy=%.4f\n", meta.Model, cp.Orientation, aff.Sx, aff.Sy)
 
-	hdr, k := hdrbuild.Build(sdrLin, rawAligned, toolopts.HDRBuild(shipped))
+	hdr, k := hdrbuild.Build(sdrLin, rawAligned, opts.HDRBuild(shipped))
 	fmt.Printf("anchor k=[%.2f %.2f %.2f]\n", k[0], k[1], k[2])
 
-	gmo := toolopts.GainMap(shipped)
+	gmo := opts.GainMap(shipped)
 	gm, gmeta, err := gainmap.Compute(sdrLin, hdr, gmo)
 	must(err)
 	fmt.Printf("gainmap %dx%d ch=%d  maxLog2=[%.3f %.3f %.3f]\n",

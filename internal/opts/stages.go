@@ -1,0 +1,110 @@
+package opts
+
+import (
+	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/gainmap"
+	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/sonylens"
+	"github.com/invis/arw2uhdr/internal/ultrahdr"
+)
+
+// The resolvers below mirror the unexported methods on [arw2uhdr.Options], one for one. They
+// exist because a command outside the root package cannot call those methods, and a tool that
+// hand-rolls the mapping instead renders a pipeline the product does not ship: four tools were
+// still passing hdrbuild.DefaultOptions() (= ModeHighlight) long after the shipped default
+// became ModeRawBoost, and one carried a verbatim copy of Demosaic.libraw.
+//
+// equiv_test.go runs the library's own stage constructors against these functions on real
+// data, so the mirror is checked by execution rather than by review.
+
+// Raw mirrors arw2uhdr.Options.rawOpts. Callers wanting a faster preview set HalfSize on the
+// result; everything else — including the vendor inset crop, which aligns the decode with the
+// area the camera JPEG covers — comes from raw.DefaultOpts and stays in step with it.
+func Raw(o arw2uhdr.Options) raw.Opts {
+	ro := raw.DefaultOpts()
+	ro.Linear = true
+	ro.Highlight = 2 // blend highlights for maximum recovery range
+	ro.Demosaic = LibRawDemosaic(o.Demosaic)
+	return ro
+}
+
+// LibRawDemosaic mirrors arw2uhdr.Demosaic.libraw.
+func LibRawDemosaic(d arw2uhdr.Demosaic) int {
+	switch d {
+	case arw2uhdr.DemosaicDCB:
+		return raw.DemosaicDCB
+	case arw2uhdr.DemosaicDHT:
+		return raw.DemosaicDHT
+	case arw2uhdr.DemosaicVNG:
+		return raw.DemosaicVNG
+	case arw2uhdr.DemosaicPPG:
+		return raw.DemosaicPPG
+	case arw2uhdr.DemosaicLinear:
+		return raw.DemosaicLinear
+	default:
+		return raw.DemosaicAHD
+	}
+}
+
+// Warp mirrors arw2uhdr.Options.warpConfig: the geometric correction the shipped pipeline
+// applies, honouring --lens and --vignetting.
+//
+// It is only half of what [arw2uhdr.NewEmbeddedLensCorrector] does. At [arw2uhdr.LensOff] the
+// corrector is not constructed enabled at all and returns the image untouched, so a caller
+// driving sonylens directly must check o.Lens itself rather than expect this config to be
+// inert — with the lens off there is no correction to configure.
+func Warp(o arw2uhdr.Options) sonylens.WarpConfig {
+	return sonylens.WarpConfig{
+		CropScale:       1.0,
+		ApplyCA:         o.Lens == arw2uhdr.LensDistortionCA,
+		ApplyVignetting: o.Vignetting,
+	}
+}
+
+// HDRBuild mirrors arw2uhdr.Options.hdrOptions.
+func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
+	ho := hdrbuild.DefaultOptions()
+	switch o.Mode {
+	case arw2uhdr.HDRRaw:
+		ho.Mode = hdrbuild.ModeRawBoost
+	case arw2uhdr.HDRDevelop:
+		ho.Mode = hdrbuild.ModeDevelop
+	default:
+		ho.Mode = hdrbuild.ModeHighlight
+	}
+	ho.Strength = o.Strength
+	ho.Threshold = o.Threshold
+	ho.RampWidth = o.RampWidth
+	ho.MaxBoostStops = o.MaxBoost
+	ho.ChromaStrength = o.Chroma
+	ho.ChromaTrack = o.ChromaTrack
+	ho.BoostCurve = o.BoostCurve
+	ho.SynthLift = o.RawLift
+	return ho
+}
+
+// GainMap mirrors arw2uhdr.Options.gainmapOptions. Tools that visualize the map usually
+// override ScaleFactor to 1 so no detail is binned away.
+//
+// Note what is NOT set: [gainmap.Options.AppliedStrength] keeps gainmap's own default of 1
+// because the library leaves it there too. Wiring it to o.Strength is the library's call to
+// make, in the root package, and mirroring a fix that has not happened would make every tool
+// render something the CLI does not.
+func GainMap(o arw2uhdr.Options) gainmap.Options {
+	gmo := gainmap.DefaultOptions()
+	gmo.MultiChannel = o.GainMap == arw2uhdr.GainMapRGB
+	gmo.MaxBoostStops = o.MaxBoost
+	gmo.ScaleFactor = o.GainMapScale
+	gmo.NeutralizeHighlights = !o.NoNeutralize
+	return gmo
+}
+
+// Encode mirrors arw2uhdr.Options.encodeOptions.
+func Encode(o arw2uhdr.Options) ultrahdr.Options {
+	eo := ultrahdr.DefaultOptions()
+	if o.GainMapQuality > 0 {
+		eo.GainMapQuality = o.GainMapQuality
+	}
+	return eo
+}
