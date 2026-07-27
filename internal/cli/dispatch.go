@@ -77,12 +77,12 @@ func usage(w io.Writer, version string) {
 	_, _ = fmt.Fprintf(w, `arw2uhdr %s — Sony ARW + JPEG → Ultra HDR (JPEG_R)
 
 usage:
-  arw2uhdr convert [flags] <input.arw> [input.jpg]   convert a pair (default command)
-  arw2uhdr batch   [flags] <dir|file>...             convert every paired ARW under paths
-  arw2uhdr verify  <file.jpg>                         check a file's Ultra HDR structure
-  arw2uhdr inspect <file.arw>                         print the embedded Sony lens profile
+  arw2uhdr convert [flags] <input.arw> [input.jpg]      convert a pair (default command)
+  arw2uhdr batch   [flags] <dir|file>...                convert every paired ARW under paths
+  arw2uhdr verify  <file.jpg>                           check Ultra HDR structure and reader compatibility
+  arw2uhdr inspect <file.arw|file.jpg>                  lens profile of an ARW, gain-map report of a JPEG
   arw2uhdr extract-gainmap [-o out] [-lift] <file.jpg>  write out the embedded gain map
-  arw2uhdr version                                    print version
+  arw2uhdr version                                      print version
 
 Run "arw2uhdr convert -h" or "arw2uhdr batch -h" for command flags.
 `, version)

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/invis/arw2uhdr"
-	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
 // runConvert implements `arw2uhdr convert`.
@@ -22,7 +21,7 @@ func runConvert(args []string) error {
 	cf.register(fs)
 	output := fs.String("o", "", "output path (default: <jpg-base>_uhdr.jpg)")
 	skip := fs.Bool("skip-existing", false, "exit 0 without work if the output exists")
-	verify := fs.Bool("verify", false, "verify the written file's Ultra HDR structure")
+	verify := fs.Bool("verify", false, "fail if the written file's Ultra HDR structure is malformed (the gain-map compatibility report is printed either way)")
 	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON result on stdout")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: arw2uhdr convert [flags] <input.arw> [input.jpg]\n\nflags:\n")
@@ -81,22 +80,34 @@ func runConvert(args []string) error {
 	if err != nil {
 		return convertExit(err)
 	}
-	if *verify {
-		data, rerr := os.ReadFile(out)
-		if rerr == nil {
-			rerr = ultrahdr.Verify(data)
-		}
-		if rerr != nil {
-			return &ExitError{Code: ExitEncode, Message: "verify failed: " + rerr.Error()}
-		}
+	// Read the output back and ask which parser families can open it. Unconditional, not gated
+	// behind -verify: the shipped default writes a per-channel gain map, which libultrahdr-based
+	// tools refuse outright unless the ISO 21496-1 segment saves them, and the person who just
+	// ran the conversion is the one who can still choose otherwise. It costs one re-read of a
+	// file the OS wrote seconds ago: measured at 2.6 ms mean over 20 runs on the 10.4 MB output
+	// of DSC01617.ARW, against the 15.5 s conversion that produced it -- 0.017% of it.
+	c, cerr := compatOf(out)
+	if cerr != nil && *verify {
+		return &ExitError{Code: ExitEncode, Message: "verify failed: " + cerr.Error()}
 	}
 
 	if *jsonOut {
-		printJSON(map[string]any{"status": "ok", "input_arw": arw, "input_jpg": jpg}, res)
+		env := map[string]any{"status": "ok", "input_arw": arw, "input_jpg": jpg}
+		if compatKnown(c) {
+			env["compatibility"] = compatFields(c)
+		}
+		printJSON(env, res)
 	} else {
 		fmt.Printf("%s  (%dx%d, %d-ch gain map, max boost %.2f stops, %d KB, %.1fs)\n",
 			res.Output, res.Width, res.Height, res.GainMapChannels, res.MaxBoostStops,
 			res.OutputBytes/1024, float64(res.ElapsedMs)/1000)
+	}
+	// Last, so it follows the result line on a terminal -- and on stderr either way, so the
+	// -json object on stdout stays the only thing on stdout.
+	if cerr != nil {
+		warnCompatUnreadable(out, cerr)
+	} else {
+		warnCompat(c)
 	}
 	return nil
 }

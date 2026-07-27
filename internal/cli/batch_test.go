@@ -63,7 +63,10 @@ func TestBatchTallyCountsOnlySuccesses(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "C_uhdr.jpg"), "already here")
 
 	got := runBatchPairs(context.Background(), conv, pairs, 2, true)
-	want := batchTally{ok: 3, failed: 1, skipped: 1, abandoned: 0, code: ExitRender}
+	// sample is A's output: the successes are A, D and E, and the rule is the lowest path,
+	// not whichever of the two workers happened to finish first.
+	want := batchTally{ok: 3, failed: 1, skipped: 1, abandoned: 0, code: ExitRender,
+		sample: filepath.Join(dir, "A_uhdr.jpg")}
 	if got != want {
 		t.Errorf("tally = %+v, want %+v", got, want)
 	}
@@ -72,6 +75,31 @@ func TestBatchTallyCountsOnlySuccesses(t *testing.T) {
 	}
 	if s := got.summary(); s != "3 ok, 1 failed, 1 skipped" {
 		t.Errorf("summary = %q, want %q", s, "3 ok, 1 failed, 1 skipped")
+	}
+}
+
+// TestBatchCompatSampleIsDeterministic checks the file the run's single gain-map compatibility
+// check inspects does not depend on how the pool scheduled: with 8 workers racing, "whichever
+// finished first" would make a batch report its warning against a different file each run.
+func TestBatchCompatSampleIsDeterministic(t *testing.T) {
+	dir := t.TempDir()
+	pairs := inputs(dir, "E", "D", "C", "B", "A") // deliberately not in sorted order
+	want := filepath.Join(dir, "A_uhdr.jpg")
+	for i := range 16 {
+		got := runBatchPairs(context.Background(), &fakeConverter{}, pairs, 8, false)
+		if got.sample != want {
+			t.Fatalf("run %d: sample = %q, want %q", i, got.sample, want)
+		}
+	}
+	// Nothing converted means nothing to inspect, and warnBatchCompat must not try.
+	empty := runBatchPairs(context.Background(), &fakeConverter{}, nil, 2, false)
+	if empty.sample != "" {
+		t.Errorf("sample = %q for an empty batch, want empty", empty.sample)
+	}
+	buf := captureWarnings(t)
+	warnBatchCompat(empty.sample)
+	if buf.String() != "" {
+		t.Errorf("warnBatchCompat(\"\") printed %q, want nothing", buf.String())
 	}
 }
 
