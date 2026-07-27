@@ -11,11 +11,36 @@ const (
 	distScale = 1.0 / 16384.0   // 2^-14, distortion knots
 	caScale   = 1.0 / 2097152.0 // 2^-21, chromatic-aberration knots
 
-	// vignScale converts vignetting knots to a brightness-gain delta. Unlike the
-	// distortion/CA scales this one is NOT yet validated against camera output, so
-	// vignetting correction is off by default (see WarpConfig.ApplyVignetting).
-	vignScale = 1.0 / 16384.0
+	// vignScale is 2^-13, the scale the vignetting knots use. They do not scale a
+	// factor linearly the way the distortion and CA knots do; see vignetteGain.
+	vignScale = 1.0 / 8192.0
 )
+
+// vignetteGain converts a vignetting knot (tag 0x7032) into the brightness gain that
+// undoes the lens falloff at that radius.
+//
+// darktable (src/iop/lens.cc, _init_coeffs_md_v1, CORRECTION_TYPE_SONY) reads the
+// knot as a transmission
+//
+//	t = (2^(0.5 - 2^(v*2^-13 - 1)))^2
+//
+// — the outer square is its "use the square of the correction factor" step — and
+// then divides the pixel by t. A knot of 0 gives t = 1 (no correction), and the
+// largest knot in the samples, 6994, gives t = 0.5715: a corner 0.81 stops down.
+// Warp multiplies rather than divides, so the gain wanted here is 1/t, which the
+// exponents collapse to exactly
+//
+//	1/t = 2^(2^(v*2^-13) - 1)
+//
+// The direction is worth stating outright because it is easy to invert: knots are
+// non-negative and grow towards the corner, t shrinks there, and the gain is above
+// 1 — the correction *brightens* the corners.
+//
+// The previous reading, 1 + v*2^-14, was a guess that happened to point the right
+// way but understated the correction by 0.10-0.29 stops at the corner.
+func vignetteGain(v int16) float64 {
+	return math.Exp2(math.Exp2(float64(v)*vignScale) - 1)
+}
 
 // WarpConfig controls the geometric (and optional photometric) correction.
 type WarpConfig struct {
@@ -25,18 +50,28 @@ type WarpConfig struct {
 	CropScale float64
 	// ApplyCA enables per-channel lateral chromatic-aberration correction.
 	ApplyCA bool
-	// ApplyVignetting enables radial brightness (vignetting) correction. EXPERIMENTAL:
-	// the knot scale is not yet validated against camera JPEGs, so this defaults to
-	// false and the default pipeline never sets it. Enable only for experiments.
+	// ApplyVignetting enables radial brightness (vignetting) correction from the
+	// embedded profile (tag 0x7032, via vignetteGain).
+	//
+	// It is off by default and the default pipeline never sets it, because against a
+	// camera JPEG it double-corrects: the camera already compensates the falloff
+	// before it writes the raw, so a decoded ARW and its own JPEG have the same
+	// radial brightness to begin with. Measured on the seven samples, with the JPEG
+	// tone curve controlled for by comparing equal-luminance pixels,
+	// log2(jpegLinear/raw) is flat to within 0.01-0.07 stops out to r=0.95, while
+	// this correction adds +0.43 to +0.81 stops at the corner.
+	//
+	// It stays available for a caller whose base image is not the camera JPEG — an
+	// externally rendered SDR base, say — and so has not had the falloff removed.
 	ApplyVignetting bool
 }
 
 // DefaultWarp returns the validated defaults: distortion + CA, no vignetting.
 func DefaultWarp() WarpConfig { return WarpConfig{CropScale: 1.0, ApplyCA: true} }
 
-// factorSpline builds a spline of (1 + knot*scale) over normalized radius [0,1],
-// with knots equi-spaced from center (r=0) to corner (r=1). Returns nil for no knots.
-func factorSpline(knots []int16, scale float64) *cubicSpline {
+// knotSpline builds a spline of f(knot) over normalized radius [0,1], with knots
+// equi-spaced from center (r=0) to corner (r=1). Returns nil for no knots.
+func knotSpline(knots []int16, f func(int16) float64) *cubicSpline {
 	n := len(knots)
 	if n == 0 {
 		return nil
@@ -47,9 +82,15 @@ func factorSpline(knots []int16, scale float64) *cubicSpline {
 		if n > 1 {
 			xs[i] = float64(i) / float64(n-1)
 		}
-		ys[i] = 1.0 + float64(knots[i])*scale
+		ys[i] = f(knots[i])
 	}
 	return newCubicSpline(xs, ys)
+}
+
+// factorSpline is knotSpline for the knots that scale a factor linearly: distortion
+// and chromatic aberration.
+func factorSpline(knots []int16, scale float64) *cubicSpline {
+	return knotSpline(knots, func(v int16) float64 { return 1.0 + float64(v)*scale })
 }
 
 // Warp applies the Sony embedded distortion (and optional lateral-CA and
@@ -84,7 +125,7 @@ func Warp(src *imaging.Image, cp *CorrParams, cfg WarpConfig) *imaging.Image {
 
 	var vsp *cubicSpline
 	if cfg.ApplyVignetting && cp.HasVignetting {
-		vsp = factorSpline(cp.Vignetting, vignScale)
+		vsp = knotSpline(cp.Vignetting, vignetteGain)
 	}
 	useVign := vsp != nil
 

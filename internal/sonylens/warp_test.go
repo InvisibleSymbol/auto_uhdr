@@ -210,3 +210,94 @@ func headLines(b []byte, n int) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// dtSonyVignette is a literal transcription of darktable's Sony vignetting factor
+// (src/iop/lens.cc, _init_coeffs_md_v1, CORRECTION_TYPE_SONY, with cor_vig_ft at its
+// default of 1), including the "use the square of the correction factor" step:
+//
+//	vig[i] = powf(2, 0.5f - powf(2, p->cor_vig_ft * vignetting[i] * powf(2, -13) - 1));
+//	vig[i] *= vig[i];
+//
+// darktable then divides the pixel by it (buf[idx + c] /= MAX(1e-4, sf)), so the
+// gain a multiply-based implementation needs is its reciprocal. Spelled out the long
+// way on purpose: vignetteGain is the collapsed form, and the point of this test is
+// that the collapse is faithful.
+func dtSonyVignette(v int16) float64 {
+	f := math.Pow(2, 0.5-math.Pow(2, float64(v)*math.Pow(2, -13)-1))
+	return f * f
+}
+
+func TestVignetteGainMatchesDarktable(t *testing.T) {
+	// The real 0x7032 knots of the seven RX100M7A samples, plus the extremes of the
+	// int16 range the parser can hand over.
+	knots := []int16{
+		0, 27, 15, 51, 67, 174, 275, 597, 977, 1520, 2228, 3079, 4006, 4955, 5935, 6897,
+		119, 138, 142, 166, 178, 220, 310, 462, 744, 1111, 1728, 2989, 4244,
+		201, 567, 1083, 1989, 3473, 5538, 6994,
+		83, 111, 115, 134, 170, 259, 849, 1424, 2294, 3933, 5320,
+		31, 127, 193, 252, 340, 439, 575, 726, 1303, 2169, 3271, 4688, 6133,
+		7, 11, 39, 71, 95, 275, 417, 619, 1327, 2344, 3625, 5103, 6639,
+		1, -1, 32767, -32768,
+	}
+	var worst float64
+	for _, v := range knots {
+		want := 1 / dtSonyVignette(v)
+		got := vignetteGain(v)
+		d := math.Abs(got - want)
+		if rel := d / want; rel > 1e-12 {
+			t.Errorf("vignetteGain(%d) = %.12g, darktable reciprocal = %.12g (rel %g)", v, got, want, rel)
+		}
+		worst = math.Max(worst, d)
+	}
+	t.Logf("worst absolute difference over %d knots: %g", len(knots), worst)
+}
+
+// The three things about the gain that are easy to get backwards, pinned separately
+// from the reference so a wrong sign cannot hide behind a matching reference.
+func TestVignetteGainDirectionAndMagnitude(t *testing.T) {
+	if got := vignetteGain(0); got != 1 {
+		t.Errorf("vignetteGain(0) = %v, want exactly 1: a zero knot means no correction", got)
+	}
+	// Monotonically increasing: larger knot, darker corner, more gain.
+	prev := vignetteGain(0)
+	for v := int16(1); v < 8000; v += 37 {
+		g := vignetteGain(v)
+		if g <= prev {
+			t.Fatalf("vignetteGain(%d) = %v is not above vignetteGain(%d) = %v", v, g, v-37, prev)
+		}
+		prev = g
+	}
+	// Magnitude at the largest knot the samples carry. 6994 is DSC01063/DSC01617 at
+	// 9mm; darktable's transmission there is 0.5715, so the gain is 1.750 = +0.807
+	// stops. The old 1 + v*2^-14 reading gave 1.427 = +0.513 stops.
+	got := vignetteGain(6994)
+	if math.Abs(got-1.749818) > 1e-5 {
+		t.Errorf("vignetteGain(6994) = %.6f, want 1.749818 (+0.807 stops)", got)
+	}
+	if old := 1 + 6994.0/16384.0; math.Abs(math.Log2(got)-math.Log2(old)) < 0.25 {
+		t.Errorf("the new gain (%.4f) is not meaningfully different from the old one (%.4f)", got, old)
+	}
+}
+
+// The gain has to survive the spline: a profile whose knots all sit at the corner
+// value must come out as a uniform gain, and the corner of a real profile must land
+// on the knot value rather than on whatever the spline extrapolates.
+func TestVignetteSplineHitsTheKnots(t *testing.T) {
+	knots := []int16{0, 0, 0, 0, 0, 0, 0, 0, 201, 567, 1083, 1989, 3473, 5538, 6994, 6994}
+	sp := knotSpline(knots, vignetteGain)
+	if sp == nil {
+		t.Fatal("knotSpline returned nil for 16 knots")
+	}
+	for i, v := range knots {
+		r := float64(i) / float64(len(knots)-1)
+		if got, want := sp.eval(r), vignetteGain(v); math.Abs(got-want) > 1e-9 {
+			t.Errorf("spline at r=%.4f (knot %d) = %.9f, want %.9f", r, i, got, want)
+		}
+	}
+	if got := sp.eval(1); math.Abs(got-1.749818) > 1e-5 {
+		t.Errorf("corner gain = %.6f, want the last knot's 1.749818", got)
+	}
+	if got := sp.eval(0); got != 1 {
+		t.Errorf("centre gain = %v, want exactly 1", got)
+	}
+}
