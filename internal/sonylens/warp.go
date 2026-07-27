@@ -71,6 +71,25 @@ func DefaultWarp() WarpConfig { return WarpConfig{CropScale: 1.0, ApplyCA: true}
 
 // knotSpline builds a spline of f(knot) over normalized radius [0,1], with knots
 // equi-spaced from center (r=0) to corner (r=1). Returns nil for no knots.
+//
+// Knot i sits at i/(n-1), so the last knot lands exactly on the corner, where Warp
+// normalizes radius by the half-diagonal. Both choices were re-measured against the
+// camera JPEGs on seven frames spanning 9-72mm, as the residual after a best-fit
+// affine (which absorbs any global scale, so only curve shape survives):
+//
+//	knot offset  -0.25   0.00   +0.25   +0.50    radius scale  0.96   1.00   1.04
+//	9mm  p50 px   2.73   0.18    2.21    3.58                  4.37   0.18   4.69
+//	72mm p50 px   2.19   0.13    2.02    2.75                  2.17   0.13   2.41
+//
+// Both are sharp optima: every neighbouring value is an order of magnitude worse.
+// This is worth stating because darktable places Sony knots at (i+0.5)/(nc-1)
+// instead (src/iop/lens.cc, _init_coeffs_md_v1) -- that is the +0.50 column, and it
+// is wrong for this body. Consistently, darktable rejects these files outright: its
+// validator (src/common/exif.cc) requires nc == vignCount, and the RX100M7A writes
+// 11 distortion knots against 16 vignetting knots.
+//
+// Choice of interpolant barely matters by comparison: swapping the cubic for a linear
+// spline moves p50 by at most 0.02 px on any of the seven frames.
 func knotSpline(knots []int16, f func(int16) float64) *cubicSpline {
 	n := len(knots)
 	if n == 0 {
