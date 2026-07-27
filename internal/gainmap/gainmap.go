@@ -52,15 +52,9 @@ import (
 	"math"
 	"sync"
 
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/imaging"
 	"github.com/invis/arw2uhdr/internal/xmath"
-)
-
-// sRGB/BT.709 luminance weights.
-const (
-	lumR = 0.2126
-	lumG = 0.7152
-	lumB = 0.0722
 )
 
 // ErrDimMismatch is returned when the SDR and HDR images differ in size.
@@ -134,6 +128,19 @@ type Options struct {
 	// for genuinely coloured, unclipped highlights. Default true.
 	NeutralizeHighlights       bool
 	NeutralizeLo, NeutralizeHi float64 // default 0.90..0.97 (matches the recovery gate)
+
+	// Space is the colour space the linear SDR and HDR pixels are expressed in. It is
+	// used for exactly one thing: the relative-luminance weights behind the
+	// single-channel (luminance) gain map and the [NeutralizeHighlights] gate. Those
+	// weights are a property of the primaries, not a universal constant — Display P3's
+	// green weight is 0.6917 against BT.709's 0.7152 — so computing luminance with the
+	// wrong row of the RGB->XYZ matrix mis-weights every channel, and because the error
+	// is per-channel it reads as a hue shift rather than a brightness one.
+	//
+	// The zero value ([color.Unknown]) and any space this build does not know resolve to
+	// [color.WorkingSpace], which is the pipeline's linear BT.709 — the behaviour every
+	// existing caller already gets.
+	Space color.Space
 }
 
 // DefaultOptions returns spec-recommended defaults. SmoothFrac defaults to 0: gain-map smoothing
@@ -143,7 +150,18 @@ func DefaultOptions() Options {
 	return Options{MultiChannel: false, MaxBoostStops: 3.0, Gamma: 1.0,
 		OffsetSDR: 1.0 / 64.0, OffsetHDR: 1.0 / 64.0, ScaleFactor: 1, SmoothFrac: 0,
 		AppliedStrength:      1.0,
-		NeutralizeHighlights: true, NeutralizeLo: 0.90, NeutralizeHi: 0.97}
+		NeutralizeHighlights: true, NeutralizeLo: 0.90, NeutralizeHi: 0.97,
+		Space: color.WorkingSpace}
+}
+
+// lumaWeights resolves [Options.Space] to its relative-luminance coefficients. The zero
+// value is [color.Unknown], whose weights are all zero — that would make every luminance
+// exactly 0 — so an unset or unrecognised space falls back to the pipeline working space.
+func (o Options) lumaWeights() [3]float64 {
+	if !o.Space.Valid() {
+		return color.WorkingSpace.LumaWeights()
+	}
+	return o.Space.LumaWeights()
 }
 
 // isFinite reports whether v is a real number: neither NaN nor ±Inf.
@@ -299,8 +317,10 @@ type GainMap struct {
 	ScaleFactor int
 }
 
-func lum(r, g, b float32) float64 {
-	return lumR*float64(r) + lumG*float64(g) + lumB*float64(b)
+// lum is the relative luminance of a linear RGB triple under the weights w, which come
+// from the primaries the pixels are expressed in ([Options.lumaWeights]).
+func lum(w [3]float64, r, g, b float32) float64 {
+	return w[0]*float64(r) + w[1]*float64(g) + w[2]*float64(b)
 }
 
 // Compute builds the gain map + metadata from SDR-linear and HDR-linear images (same
@@ -328,6 +348,7 @@ func ComputeWithStats(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, S
 	gainLog2 := func(s, h float64) float64 {
 		return math.Log2((h + o.OffsetHDR) / (s + o.OffsetSDR))
 	}
+	lw := o.lumaWeights()
 	// gainsAt returns the per-channel log2 gains at source pixel offset i, applying
 	// highlight neutralization when enabled. Single-channel returns the luminance
 	// gain in element 0. Both passes use it, so maxLog2 always bounds the encoded gains.
@@ -338,13 +359,13 @@ func ComputeWithStats(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, S
 	gainsAt := func(i int) [3]float64 {
 		if !o.MultiChannel {
 			return finite3([3]float64{gainLog2(
-				lum(sdr.Pix[i], sdr.Pix[i+1], sdr.Pix[i+2]),
-				lum(hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))})
+				lum(lw, sdr.Pix[i], sdr.Pix[i+1], sdr.Pix[i+2]),
+				lum(lw, hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))})
 		}
 		var g [3]float64
 		if o.NeutralizeHighlights {
-			ls := lum(sdr.Pix[i], sdr.Pix[i+1], sdr.Pix[i+2])
-			gLum := gainLog2(ls, lum(hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))
+			ls := lum(lw, sdr.Pix[i], sdr.Pix[i+1], sdr.Pix[i+2])
+			gLum := gainLog2(ls, lum(lw, hdr.Pix[i], hdr.Pix[i+1], hdr.Pix[i+2]))
 			w := xmath.Smoothstep(o.NeutralizeLo, o.NeutralizeHi, ls)
 			for c := range 3 {
 				g[c] = xmath.Lerp(gainLog2(float64(sdr.Pix[i+c]), float64(hdr.Pix[i+c])), gLum, w)
