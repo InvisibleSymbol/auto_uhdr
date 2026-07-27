@@ -195,6 +195,12 @@ func (o Options) gainmapOptions() gainmap.Options {
 	gmo.MaxBoostStops = o.MaxBoost
 	gmo.ScaleFactor = o.GainMapScale
 	gmo.NeutralizeHighlights = !o.NoNeutralize
+	// Strength is applied upstream by the renderer, so the gain map must be told what it
+	// was: the declared capacity is derived from the same gains Strength scaled, and
+	// without this normalisation the multiplier divides straight back out of a conforming
+	// renderer's weight and the dial does nothing below saturation. See
+	// [gainmap.Options.AppliedStrength]. At Strength 1 this is the identity.
+	gmo.AppliedStrength = o.Strength
 	return gmo
 }
 

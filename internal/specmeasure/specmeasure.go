@@ -21,6 +21,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/xmath"
 )
@@ -87,17 +88,14 @@ func loadScene(ctx context.Context, name string, o arw2uhdr.Options) (*scene, er
 	return &scene{Name: name, BaseJPEG: base, SDRLinear: sdrLin, RawAligned: rawAligned}, nil
 }
 
-// gainmapOptionsFor mirrors the unexported arw2uhdr.Options.gainmapOptions so the
-// measurement encodes with the shipped gain-map settings rather than bare defaults.
-// AppliedStrength is what the CLI has yet to wire up; the caller sets it explicitly.
-func gainmapOptionsFor(o arw2uhdr.Options) gainmap.Options {
-	gmo := gainmap.DefaultOptions()
-	gmo.MultiChannel = o.GainMap == arw2uhdr.GainMapRGB
-	gmo.MaxBoostStops = o.MaxBoost
-	gmo.ScaleFactor = o.GainMapScale
-	gmo.NeutralizeHighlights = !o.NoNeutralize
-	return gmo
-}
+// gainmapOptionsFor resolves the shipped gain-map settings for o, so a measurement
+// encodes what the CLI encodes rather than bare defaults.
+//
+// It used to be a third hand-written copy of arw2uhdr.Options.gainmapOptions, alongside
+// internal/opts's; it now delegates, so there is one mirror of the library's resolver and
+// equiv_test.go checks that one by execution. Callers that sweep AppliedStrength still
+// overwrite it after the call — the point of those sweeps is the field itself.
+func gainmapOptionsFor(o arw2uhdr.Options) gainmap.Options { return opts.GainMap(o) }
 
 // renderWeight is the weight a conforming Ultra HDR renderer applies to a gain map on a
 // display with headroomStops = log2(maxDisplayBoost) of headroom.

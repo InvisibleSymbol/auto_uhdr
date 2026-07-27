@@ -87,16 +87,17 @@ func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 // GainMap mirrors arw2uhdr.Options.gainmapOptions. Tools that visualize the map usually
 // override ScaleFactor to 1 so no detail is binned away.
 //
-// Note what is NOT set: [gainmap.Options.AppliedStrength] keeps gainmap's own default of 1
-// because the library leaves it there too. Wiring it to o.Strength is the library's call to
-// make, in the root package, and mirroring a fix that has not happened would make every tool
-// render something the CLI does not.
+// [gainmap.Options.AppliedStrength] is set from o.Strength, as the library now does: the
+// renderer has already scaled every gain by it, so the declared capacity has to be
+// normalised back or the multiplier cancels against a conforming renderer's weight. A tool
+// that left it at gainmap's default of 1 would render a strength dial the CLI does not have.
 func GainMap(o arw2uhdr.Options) gainmap.Options {
 	gmo := gainmap.DefaultOptions()
 	gmo.MultiChannel = o.GainMap == arw2uhdr.GainMapRGB
 	gmo.MaxBoostStops = o.MaxBoost
 	gmo.ScaleFactor = o.GainMapScale
 	gmo.NeutralizeHighlights = !o.NoNeutralize
+	gmo.AppliedStrength = o.Strength
 	return gmo
 }
 
