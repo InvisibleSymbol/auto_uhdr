@@ -18,8 +18,13 @@ package arw2uhdr
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/invis/arw2uhdr/internal/color"
@@ -126,9 +131,19 @@ func (c *Converter) Convert(ctx context.Context, in Input) (*Result, error) {
 	}
 	sdrLin := linearizeSRGB(jpg)
 
+	// The two inline steps below are stages in everything but name, and they are the
+	// expensive ones — registration alone was 46% of wall clock and 66% of allocation when
+	// the pipeline was profiled. Every implemented stage opens with this check; without it
+	// here, cancelling during a batch still paid for a full resize and estimate first.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rawAligned := img.Resize(jpg.W, jpg.H)
 	res := &Result{RegistrationSx: 1, RegistrationSy: 1}
 	if c.Register {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		aff := register.Estimate(jpg, rawAligned, register.Options{})
 		rawAligned = aff.Apply(rawAligned, jpg.W, jpg.H)
 		res.Registered = true
@@ -149,7 +164,15 @@ func (c *Converter) Convert(ctx context.Context, in Input) (*Result, error) {
 	if err != nil {
 		return nil, stageErr(StageEncode, err)
 	}
-	if err := os.WriteFile(in.Output, enc.Data, 0o644); err != nil {
+	// The encode is the longest single step, and a stage that only checks ctx on entry
+	// reports success for work the caller cancelled part-way through. Convert then wrote the
+	// file and returned a nil error: review finding A5 measured a 10,642,129-byte output
+	// left behind by a conversion the caller had cancelled. Re-check before committing
+	// anything to disk, and report the cancellation instead of the result.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(in.Output, enc.Data, 0o644); err != nil {
 		return nil, stageErr(StageWrite, err)
 	}
 
@@ -162,6 +185,60 @@ func (c *Converter) Convert(ctx context.Context, in Input) (*Result, error) {
 	res.ElapsedMs = time.Since(t0).Milliseconds()
 	log.Debug("done", "bytes", res.OutputBytes, "elapsed_ms", res.ElapsedMs)
 	return res, nil
+}
+
+// writeFileAtomic writes data to a temporary file beside path and renames it into place, so
+// path is either absent or a complete Ultra HDR file and never a truncated one.
+//
+// os.WriteFile creates and truncates the destination up front, which makes every failure
+// after that point — a cancelled context, ENOSPC part-way through a 13 MB file, a killed
+// process — leave a partial JPEG where a reader expects a whole one. --skip-existing then
+// treats that stub as done. rename(2) within one directory is atomic on POSIX, and keeping
+// the temporary in the destination's own directory is what keeps it a rename rather than a
+// cross-device copy.
+//
+// The temporary is opened with perm rather than chmod'ed afterwards so the caller's umask
+// still applies, exactly as it did to os.WriteFile.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	var f *os.File
+	var tmp string
+	for attempt := 0; ; attempt++ {
+		tmp = filepath.Join(dir, "."+base+".tmp"+strconv.FormatUint(rand.Uint64(), 36))
+		var err error
+		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || attempt >= 100 {
+			return err
+		}
+	}
+	// From here every exit removes the temporary; clearing tmp marks the successful path,
+	// where it has already been renamed away.
+	defer func() {
+		if tmp != "" {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	// Without the sync, a crash between rename and writeback can leave the destination
+	// present but empty — the one state the rename was supposed to make impossible.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	tmp = ""
+	return nil
 }
 
 // linearizeSRGB converts a gamma-sRGB image to scene-linear.

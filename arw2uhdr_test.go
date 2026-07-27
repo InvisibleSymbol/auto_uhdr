@@ -833,3 +833,176 @@ func TestConvertRejectsInvalidOptionsWithoutTouchingTheInput(t *testing.T) {
 		})
 	}
 }
+
+// cancellingEncoder finishes a real encode and only then cancels, standing in for a caller who
+// hits Ctrl-C while the container is being assembled. The stage itself succeeds, so nothing
+// downstream of it learns about the cancellation unless Convert asks.
+type cancellingEncoder struct {
+	inner  arw2uhdr.UltraHDREncoder
+	cancel context.CancelFunc
+}
+
+func (e cancellingEncoder) Encode(ctx context.Context, base []byte, sdr, hdr *arw2uhdr.Image) (arw2uhdr.EncodeResult, error) {
+	res, err := e.inner.Encode(ctx, base, sdr, hdr)
+	e.cancel()
+	return res, err
+}
+
+// TestCancellationDuringEncodeLeavesNoOutput is review finding A5. Every stage checked ctx on
+// entry and nothing checked it again, so a cancellation arriving during the longest step —
+// the encode — was invisible: Convert wrote the file and returned a nil error. The review
+// measured a 10,642,129-byte Ultra HDR left on disk by a conversion the caller had cancelled,
+// which --skip-existing would then treat as done.
+func TestCancellationDuringEncodeLeavesNoOutput(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	const clipRow = 0.75
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	o := arw2uhdr.DefaultOptions()
+	o.Register = false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+	conv.Encoder = cancellingEncoder{inner: conv.Encoder, cancel: cancel}
+
+	res, err := conv.Convert(ctx, arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Convert() = (%v, %v), want a context.Canceled error", res, err)
+	}
+	if res != nil {
+		t.Errorf("Convert() returned a Result alongside the cancellation: %+v", res)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("os.Stat(%s) = %v, want the output not to exist", out, err)
+	}
+	// The atomic write must not leave its scratch file behind either, on any exit path.
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != "in.jpg" {
+			t.Errorf("cancelled conversion left %s behind", e.Name())
+		}
+	}
+}
+
+// TestOutputIsWrittenAtomically: the destination is never observed truncated, and the scratch
+// file is gone by the time Convert returns. os.WriteFile truncated the destination up front,
+// so any failure after that point — cancellation, ENOSPC part-way through 13 MB, a kill —
+// left a partial JPEG that --skip-existing would accept as finished.
+func TestOutputIsWrittenAtomically(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	const clipRow = 0.75
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	// Pre-existing content at the destination, to prove it is replaced rather than truncated
+	// and refilled: a failed run must leave the old file intact.
+	if err := os.WriteFile(out, []byte("previous output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	o := arw2uhdr.DefaultOptions()
+	o.Register = false
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+
+	res, err := conv.Convert(context.Background(), arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != res.OutputBytes {
+		t.Errorf("on-disk size %d != reported %d", len(data), res.OutputBytes)
+	}
+	if err := ultrahdr.Verify(data); err != nil {
+		t.Errorf("output is not a valid Ultra HDR: %v", err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != "in.jpg" && e.Name() != "out.jpg" {
+			t.Errorf("scratch file %s survived the write", e.Name())
+		}
+	}
+	// The mode os.WriteFile would have produced, umask included.
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pi, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	oi, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oi.Mode().Perm() != pi.Mode().Perm() {
+		t.Errorf("output mode %v, want %v (the umask must still apply)", oi.Mode().Perm(), pi.Mode().Perm())
+	}
+}
+
+// TestCancellationBeforeRegistrationSkipsTheExpensiveInlineWork covers the two steps Convert
+// runs itself rather than through a stage — the resize and the affine estimate. They were the
+// only part of the pipeline with no cancellation check at all, and profiling put registration
+// at 46% of wall clock, so a cancelled batch used to pay for one of those in full.
+func TestCancellationBeforeRegistrationSkipsTheExpensiveInlineWork(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	writeRampJPEG(t, jpg, W, H, 0.75)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	o := arw2uhdr.DefaultOptions() // Register stays on: it is the step being skipped
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: 0.75}
+	// The corrector runs between the decode and the inline block, so cancelling here lands
+	// the pipeline exactly at the resize with no stage boundary left to catch it.
+	conv.Corrector = cancellingCorrector{cancel: cancel}
+	conv.Renderer = failingRenderer{}
+
+	_, err := conv.Convert(ctx, arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Convert() = %v, want context.Canceled from the inline block", err)
+	}
+	if errors.Is(err, errRendererReached) {
+		t.Error("Convert() ran registration and the renderer after cancellation")
+	}
+}
+
+type cancellingCorrector struct{ cancel context.CancelFunc }
+
+func (c cancellingCorrector) Correct(_ context.Context, img *arw2uhdr.Image, _ string) (*arw2uhdr.Image, error) {
+	c.cancel()
+	return img, nil
+}
+
+var errRendererReached = errors.New("renderer reached")
+
+type failingRenderer struct{}
+
+func (failingRenderer) Render(context.Context, *arw2uhdr.Image, *arw2uhdr.Image) (*arw2uhdr.Image, error) {
+	return nil, errRendererReached
+}
