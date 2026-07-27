@@ -1,0 +1,117 @@
+// Package specmeasure holds the real-data measurements behind the Ultra HDR
+// spec-conformance fixes in internal/gainmap and internal/ultrahdr.
+//
+// Synthetic fixtures can show that a mechanism works; they cannot show that it mattered
+// on the images this tool actually converts. Every finding these fixes address was
+// measured on the seven Sony ARW + camera-JPEG pairs that live beside the module root, so
+// the verification lives here, runs the real pipeline end to end, and prints the numbers.
+//
+// The tests skip when the samples are absent (and under `go test -short`, since decoding
+// seven 20 MP raws is a minutes-long job, not a unit test). They are measurements kept
+// executable, not gates on a build.
+package specmeasure
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	arw2uhdr "github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/color"
+	"github.com/invis/arw2uhdr/internal/gainmap"
+	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/register"
+	"github.com/invis/arw2uhdr/internal/xmath"
+)
+
+// sceneNames are the seven capture pairs the fixes were measured against.
+var sceneNames = []string{
+	"DSC00468", "DSC01062", "DSC01063", "DSC01220", "DSC01617", "DSC01885", "DSC02028",
+}
+
+// samplePaths resolves one scene's ARW and JPEG. `samples` and `jpegs` are siblings of
+// the module root, and this package sits at <module>/internal/specmeasure, so three ".."
+// reach them. TestSamplePathDepth pins that count so a wrong one fails loudly instead of
+// skipping every measurement in silence.
+func samplePaths(name string) (arw, jpg string) {
+	return filepath.Join("..", "..", "..", "samples", name+".ARW"),
+		filepath.Join("..", "..", "..", "jpegs", name+".JPG")
+}
+
+// scene is one capture decoded, lens-corrected and registered onto the JPEG grid — every
+// pipeline stage before the HDR rendition, which is the part that does not depend on
+// --strength and therefore only has to run once per scene.
+type scene struct {
+	Name       string
+	BaseJPEG   []byte         // the camera JPEG bytes, i.e. the SDR base as shipped
+	SDRLinear  *imaging.Image // the JPEG linearised out of sRGB
+	RawAligned *imaging.Image // the decoded raw, lens-corrected and registered to the JPEG
+}
+
+// loadScene runs decode -> lens correction -> registration for one capture, using the
+// shipped pipeline stages so the measurement sees exactly what a real conversion sees.
+// The steps between the stages mirror Converter.Convert, whose equivalents are unexported.
+func loadScene(ctx context.Context, name string, o arw2uhdr.Options) (*scene, error) {
+	arwPath, jpgPath := samplePaths(name)
+	c := arw2uhdr.New(o)
+
+	img, _, err := c.Decoder.Decode(ctx, arwPath)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", arwPath, err)
+	}
+	if img, err = c.Corrector.Correct(ctx, img, arwPath); err != nil {
+		return nil, fmt.Errorf("lens-correct %s: %w", arwPath, err)
+	}
+	jpg, err := imaging.LoadImage(jpgPath)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", jpgPath, err)
+	}
+	base, err := os.ReadFile(jpgPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", jpgPath, err)
+	}
+
+	sdrLin := imaging.New(jpg.W, jpg.H)
+	imaging.ParallelRows(jpg.H, func(y0, y1 int) {
+		for i := y0 * jpg.W * 3; i < y1*jpg.W*3; i++ {
+			sdrLin.Pix[i] = color.SRGBDecode(jpg.Pix[i])
+		}
+	})
+
+	rawAligned := img.Resize(jpg.W, jpg.H)
+	if o.Register {
+		aff := register.Estimate(jpg, rawAligned, register.Options{})
+		rawAligned = aff.Apply(rawAligned, jpg.W, jpg.H)
+	}
+	return &scene{Name: name, BaseJPEG: base, SDRLinear: sdrLin, RawAligned: rawAligned}, nil
+}
+
+// gainmapOptionsFor mirrors the unexported arw2uhdr.Options.gainmapOptions so the
+// measurement encodes with the shipped gain-map settings rather than bare defaults.
+// AppliedStrength is what the CLI has yet to wire up; the caller sets it explicitly.
+func gainmapOptionsFor(o arw2uhdr.Options) gainmap.Options {
+	gmo := gainmap.DefaultOptions()
+	gmo.MultiChannel = o.GainMap == arw2uhdr.GainMapRGB
+	gmo.MaxBoostStops = o.MaxBoost
+	gmo.ScaleFactor = o.GainMapScale
+	gmo.NeutralizeHighlights = !o.NoNeutralize
+	return gmo
+}
+
+// renderWeight is the weight a conforming Ultra HDR renderer applies to a gain map on a
+// display with headroomStops = log2(maxDisplayBoost) of headroom.
+func renderWeight(m gainmap.Metadata, headroomStops float64) float64 {
+	if m.CapacityMax <= m.CapacityMin {
+		return 1
+	}
+	return xmath.Clamp01((headroomStops - m.CapacityMin) / (m.CapacityMax - m.CapacityMin))
+}
+
+// peakRenderedStops is the boost, in stops, that a display with the given headroom
+// actually delivers at the map's brightest sample. That sample encodes to 255, so its
+// log recovery is 1 and its stored boost is exactly MaxLog2; every dimmer sample scales
+// by the same weight, so this one number characterises the whole map.
+func peakRenderedStops(m gainmap.Metadata, headroomStops float64) float64 {
+	return renderWeight(m, headroomStops) * max(m.MaxLog2[0], m.MaxLog2[1], m.MaxLog2[2])
+}
