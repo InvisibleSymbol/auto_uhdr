@@ -1,11 +1,14 @@
 package opts
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
@@ -210,21 +213,52 @@ func TestGainMapMirrorsTheShippedMap(t *testing.T) {
 	}
 }
 
-// AppliedStrength is the one field where mirroring the library is a bug in both places:
-// --strength scales the HDR rendition, then the gain map re-derives its own capacity from
-// the result and the extra push cancels out. The library does not set it, so this package
-// does not either — tools must render what ships. This test fails the moment the library
-// wires it up, which is the moment the mirror has to follow.
-func TestGainMapLeavesAppliedStrengthAloneUntilTheLibraryDoes(t *testing.T) {
+// AppliedStrength is the field this guard used to assert was deliberately unset, back when
+// the library left it at gainmap's default and mirroring a fix that had not happened would
+// have made every tool render a strength dial the CLI did not have. options.go now wires it,
+// so the guard is the opposite assertion: the mirror must follow, or a tool's gain map
+// declares a capacity the shipped file does not.
+func TestGainMapCarriesAppliedStrength(t *testing.T) {
 	o := arw2uhdr.DefaultOptions()
-	o.Strength = 2.0
-	got, def := GainMap(o).AppliedStrength, gainmap.DefaultOptions().AppliedStrength
-	if got != def {
-		t.Fatalf("AppliedStrength = %v, want gainmap's default %v", got, def)
+	for _, s := range []float64{0.5, 1.0, 2.0} {
+		o.Strength = s
+		if got := GainMap(o).AppliedStrength; got != s {
+			t.Errorf("AppliedStrength = %v at --strength %v, want %v", got, s, s)
+		}
 	}
-	if got == o.Strength {
-		t.Fatalf("AppliedStrength now equals --strength (%v); if options.go started wiring "+
-			"it, GainMap must too, and this guard should become the opposite assertion", o.Strength)
+	// At the shipped default the wiring must be the identity gainmap documents, so the
+	// files this mirror renders stay byte-identical to the ones that shipped.
+	o = arw2uhdr.DefaultOptions()
+	if got, def := GainMap(o).AppliedStrength, gainmap.DefaultOptions().AppliedStrength; got != def {
+		t.Errorf("at the shipped defaults AppliedStrength = %v, want gainmap's %v", got, def)
+	}
+}
+
+// The luminance weights behind a single-channel map and the NeutralizeHighlights gate are a
+// property of the primaries, so gainmap has to be told which space its pixels are in. Both
+// of them arrive in the pipeline's working space; saying Unknown would work by accident
+// (gainmap resolves it to WorkingSpace) and stop working the moment that default changes.
+func TestStageOptionsDeclareTheWorkingSpace(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	if got := GainMap(o).Space; got != color.WorkingSpace {
+		t.Errorf("gainmap Space = %v, want %v", got, color.WorkingSpace)
+	}
+	if got := HDRBuild(o).Space; got != color.WorkingSpace {
+		t.Errorf("hdrbuild Space = %v, want %v", got, color.WorkingSpace)
+	}
+}
+
+// S3: the Ultra HDR spec requires the primary image to carry an ICC profile and a Sony
+// camera JPEG has none to inherit, so the library synthesises one. A tool that assembled a
+// container without it would write a file the library does not.
+func TestEncodeAttachesAnICCProfile(t *testing.T) {
+	got := Encode(arw2uhdr.DefaultOptions()).ICCProfile
+	if len(got) == 0 {
+		t.Fatal("no ICC profile configured for the primary image")
+	}
+	if !bytes.Equal(got, icc.SRGBProfile()) {
+		t.Errorf("configured profile is %d bytes, want icc.SRGBProfile()'s %d",
+			len(got), len(icc.SRGBProfile()))
 	}
 }
 

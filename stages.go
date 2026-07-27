@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/imaging"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/sonylens"
@@ -143,6 +145,40 @@ func (e goEncoder) logger() *slog.Logger {
 	return e.log
 }
 
+// profileFor picks the ICC profile to attach to a base JPEG that carries none.
+//
+// configured is what [Options.encodeOptions] resolved, which for this tool's input contract
+// — a Sony camera JPEG — is sRGB. The base's own evidence outranks it: [icc.IdentifyJPEG]
+// reads an embedded profile first and EXIF ColorSpace / InteropIndex second, so an Adobe RGB
+// file that only says so in EXIF is identifiable, and stamping sRGB on it would turn a
+// recoverable ambiguity into a wrong answer. A base that already has a profile never reaches
+// this decision — [ultrahdr.Encode] leaves it alone — so this only ever fills a gap.
+func (e goEncoder) profileFor(baseJPEG, configured []byte) []byte {
+	id := icc.IdentifyJPEG(baseJPEG)
+	switch id.Space {
+	case color.Unknown:
+		// No evidence at all. Every reader already treats an untagged JPEG as sRGB, so
+		// tagging it sRGB changes no rendering — it only stops the file being ambiguous.
+		e.logger().Debug("base JPEG declares no colour space; tagging it sRGB",
+			"evidence", id.String())
+		return configured
+	case color.SRGB, color.LinearSRGB:
+		return configured
+	default:
+		// A known non-sRGB base. Describe what it actually is. This also makes S4 visible
+		// rather than silent: the HDR build linearized these pixels as if they were sRGB.
+		p, err := icc.Build(icc.BuildOptions{Space: id.Space})
+		if err != nil {
+			e.logger().Debug("cannot synthesise a profile for the base's colour space",
+				"space", id.Space.String(), "err", err)
+			return nil
+		}
+		e.logger().Debug("base JPEG is not sRGB; the linear stages assumed it was",
+			"space", id.Space.String(), "evidence", id.String())
+		return p
+	}
+}
+
 func (e goEncoder) Encode(ctx context.Context, baseJPEG []byte, sdrLinear, hdrLinear *Image) (EncodeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return EncodeResult{}, err
@@ -162,7 +198,9 @@ func (e goEncoder) Encode(ctx context.Context, baseJPEG []byte, sdrLinear, hdrLi
 			"max_required_stops", max(stats.MaxRequiredLog2[0], stats.MaxRequiredLog2[1], stats.MaxRequiredLog2[2]),
 			"saturated_frac", stats.SaturatedFrac())
 	}
-	data, err := ultrahdr.Encode(baseJPEG, gm, meta, e.enc)
+	enc := e.enc
+	enc.ICCProfile = e.profileFor(baseJPEG, e.enc.ICCProfile)
+	data, err := ultrahdr.Encode(baseJPEG, gm, meta, enc)
 	if err != nil {
 		return EncodeResult{}, err
 	}

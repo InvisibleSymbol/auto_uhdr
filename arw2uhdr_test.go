@@ -1,11 +1,12 @@
 package arw2uhdr_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"image"
-	"image/color"
+	stdcolor "image/color"
 	"image/jpeg"
 	"log/slog"
 	"math"
@@ -16,6 +17,8 @@ import (
 	"testing"
 
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/color"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
@@ -50,7 +53,7 @@ func writeTinyJPEG(t *testing.T, path string, w, h int) {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{uint8(x * 8 % 256), uint8(y * 8 % 256), 200, 255})
+			img.Set(x, y, stdcolor.RGBA{uint8(x * 8 % 256), uint8(y * 8 % 256), 200, 255})
 		}
 	}
 	f, err := os.Create(path)
@@ -158,7 +161,7 @@ func writeRampJPEG(t *testing.T, path string, w, h int, clipRow float64) {
 		// the decoder emits scene-linear, so encode the JPEG with the matching sRGB transfer
 		s := uint8(math.Round(255 * srgbEncode(v)))
 		for x := range w {
-			img.Set(x, y, color.RGBA{s, s, s, 255})
+			img.Set(x, y, stdcolor.RGBA{s, s, s, 255})
 		}
 	}
 	f, err := os.Create(path)
@@ -464,4 +467,114 @@ func TestBoostCeilingTruncationIsReported(t *testing.T) {
 	if r := run(8.0); r != nil {
 		t.Errorf("reported truncation under a ceiling no sample reaches: %v", r)
 	}
+}
+
+// TestOutputCarriesAnICCProfile covers S3: the Ultra HDR spec requires the primary image to
+// carry an ICC profile and a Sony camera JPEG has none to inherit — it signals sRGB through
+// EXIF ColorSpace=1 / InteropIndex "R98", which is not a profile. The encoder therefore
+// synthesises one. Measured on the real samples the segment costs 2598 bytes (a 2580-byte
+// v2 profile plus the APP2 wrapper), 0.02% of a 12 MB output.
+func TestOutputCarriesAnICCProfile(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	writeTinyJPEG(t, jpg, 64, 48)
+
+	opts := arw2uhdr.DefaultOptions()
+	opts.Register = false
+	conv := arw2uhdr.New(opts)
+	conv.Decoder = fakeDecoder{w: 64, h: 48}
+	conv.Corrector = identityCorrector{}
+	if _, err := conv.Convert(context.Background(),
+		arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out}); err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := icc.ExtractProfile(data)
+	if err != nil {
+		t.Fatalf("no ICC profile on the primary image: %v", err)
+	}
+	if id := icc.IdentifyJPEG(data); id.Space != color.SRGB {
+		t.Errorf("the attached profile identifies as %v, want sRGB (%s)", id.Space, id)
+	}
+	if !bytes.Equal(prof, icc.SRGBProfile()) {
+		t.Errorf("attached %d profile bytes, want icc.SRGBProfile()'s %d", len(prof), len(icc.SRGBProfile()))
+	}
+	// Adding an APP2 segment shifts every MPF offset in the container; the file has to
+	// still parse as Ultra HDR and still decode as a JPEG.
+	if err := ultrahdr.Verify(data); err != nil {
+		t.Errorf("the ICC segment broke the container: %v", err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+		t.Errorf("the ICC segment broke the primary image: %v", err)
+	}
+}
+
+// TestBaseWithItsOwnProfileKeepsIt is the other half: a base that arrives tagged describes
+// the pixels that are actually there, so a synthesised profile must not overwrite it.
+func TestBaseWithItsOwnProfileKeepsIt(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	writeTinyJPEG(t, jpg, 64, 48)
+
+	p3, err := icc.Build(icc.BuildOptions{Space: color.DisplayP3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged, err := os.ReadFile(jpg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jpg, withICC(t, tagged, p3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := arw2uhdr.DefaultOptions()
+	opts.Register = false
+	conv := arw2uhdr.New(opts)
+	conv.Decoder = fakeDecoder{w: 64, h: 48}
+	conv.Corrector = identityCorrector{}
+	if _, err := conv.Convert(context.Background(),
+		arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out}); err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := icc.ExtractProfile(data)
+	if err != nil {
+		t.Fatalf("the base's own profile did not survive: %v", err)
+	}
+	if !bytes.Equal(got, p3) {
+		t.Errorf("output carries %d profile bytes, want the base's own %d", len(got), len(p3))
+	}
+	if bytes.Equal(got, icc.SRGBProfile()) {
+		t.Error("the base's Display P3 profile was replaced with the synthesised sRGB one")
+	}
+}
+
+// withICC splices an ICC_PROFILE APP2 segment in immediately after SOI. One segment is
+// enough for the sizes used here; the 65533-byte multi-chunk form is internal/icc's problem,
+// not this test's.
+func withICC(t *testing.T, jpg, profile []byte) []byte {
+	t.Helper()
+	const sig = "ICC_PROFILE\x00"
+	payload := make([]byte, 0, len(sig)+2+len(profile))
+	payload = append(payload, sig...)
+	payload = append(payload, 1, 1) // chunk 1 of 1
+	payload = append(payload, profile...)
+	if len(payload)+2 > 0xFFFF {
+		t.Fatalf("profile too large for a single APP2 segment (%d bytes)", len(payload))
+	}
+	var out []byte
+	out = append(out, jpg[:2]...) // SOI
+	out = append(out, 0xFF, 0xE2)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(payload)+2))
+	out = append(out, payload...)
+	return append(out, jpg[2:]...)
 }

@@ -3,8 +3,10 @@ package arw2uhdr
 import (
 	"log/slog"
 
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
@@ -186,6 +188,13 @@ func (o Options) hdrOptions() hdrbuild.Options {
 	ho.ChromaTrack = o.ChromaTrack
 	ho.BoostCurve = o.BoostCurve
 	ho.SynthLift = o.RawLift
+	// Both of the renderer's inputs are in the pipeline's working space by construction:
+	// linearizeSRGB decodes the JPEG into it and the raw decode delivers it. Saying so
+	// explicitly is what makes hdrbuild take its luma weights from the space's own
+	// RGB->XYZ row instead of a hardcoded BT.709 triple. WorkingSpace *is* BT.709, so the
+	// numbers do not move — the point is that the assumption is now written down where a
+	// future caller feeding wider-gamut pixels has to confront it.
+	ho.Space = color.WorkingSpace
 	return ho
 }
 
@@ -201,6 +210,10 @@ func (o Options) gainmapOptions() gainmap.Options {
 	// renderer's weight and the dial does nothing below saturation. See
 	// [gainmap.Options.AppliedStrength]. At Strength 1 this is the identity.
 	gmo.AppliedStrength = o.Strength
+	// Same statement as hdrOptions makes, for the same reason: the luminance behind a
+	// single-channel map and the NeutralizeHighlights gate are weighted by the space's
+	// own primaries, and this pipeline's pixels are working-space linear.
+	gmo.Space = color.WorkingSpace
 	return gmo
 }
 
@@ -209,6 +222,16 @@ func (o Options) encodeOptions() ultrahdr.Options {
 	if o.GainMapQuality > 0 {
 		eo.GainMapQuality = o.GainMapQuality
 	}
+	// The Ultra HDR spec says the primary image must carry an ICC profile, and a Sony
+	// camera JPEG carries none — it signals sRGB through EXIF ColorSpace=1 / InteropIndex
+	// "R98" instead, which all seven sample files do. So the file this tool writes is
+	// ambiguous unless it synthesises one. [ultrahdr.Options.ICCProfile] is only consulted
+	// when the base has no profile of its own, so a base that came tagged keeps its own.
+	//
+	// sRGB is the configured default rather than the final answer: [goEncoder.Encode]
+	// replaces it from the base's own evidence, because tagging an untagged Adobe RGB
+	// JPEG as sRGB would cement an error the file still had enough information to avoid.
+	eo.ICCProfile = icc.SRGBProfile()
 	return eo
 }
 

@@ -2,8 +2,10 @@ package opts
 
 import (
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
@@ -81,6 +83,7 @@ func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 	ho.ChromaTrack = o.ChromaTrack
 	ho.BoostCurve = o.BoostCurve
 	ho.SynthLift = o.RawLift
+	ho.Space = color.WorkingSpace
 	return ho
 }
 
@@ -98,14 +101,24 @@ func GainMap(o arw2uhdr.Options) gainmap.Options {
 	gmo.ScaleFactor = o.GainMapScale
 	gmo.NeutralizeHighlights = !o.NoNeutralize
 	gmo.AppliedStrength = o.Strength
+	gmo.Space = color.WorkingSpace
 	return gmo
 }
 
-// Encode mirrors arw2uhdr.Options.encodeOptions.
+// Encode mirrors arw2uhdr.Options.encodeOptions, including the synthesised sRGB ICC
+// profile the Ultra HDR spec asks the primary image to carry and a Sony camera JPEG does
+// not supply.
+//
+// One thing it cannot mirror: the library's encoder re-derives that profile from the base
+// JPEG's own evidence (icc.IdentifyJPEG) before handing it to ultrahdr.Encode, so an Adobe
+// RGB base is tagged Adobe RGB rather than sRGB. That decision needs the base bytes, which
+// an Options-to-Options resolver does not have. For every base this project converts — a
+// Sony JPEG, untagged, EXIF-sRGB — the two agree, which is what equiv_test.go checks.
 func Encode(o arw2uhdr.Options) ultrahdr.Options {
 	eo := ultrahdr.DefaultOptions()
 	if o.GainMapQuality > 0 {
 		eo.GainMapQuality = o.GainMapQuality
 	}
+	eo.ICCProfile = icc.SRGBProfile()
 	return eo
 }
