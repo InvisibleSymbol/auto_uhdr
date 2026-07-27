@@ -35,12 +35,18 @@ func strengthOpts() Options {
 }
 
 // strengthScene returns an SDR image and the HDR image an upstream renderer running at
-// boost multiplier s would produce from it: a ramp whose per-pixel log2 gain is s*g0,
-// with g0 spanning 0..1.5 stops. Multiplying the log-domain gain is what hdrbuild's
-// ModeRawBoost Strength does, so this is the input Compute actually sees at --strength s.
-func strengthScene(w, h int, s float64) (sdr, hdr *imaging.Image) {
-	sdr, hdr = imaging.New(w, h), imaging.New(w, h)
-	n := w * h
+// boost multiplier s would produce from it: a single row of n samples whose per-pixel log2
+// gain is s*g0, with g0 spanning 0..1.5 stops. Multiplying the log-domain gain is what
+// hdrbuild's ModeRawBoost Strength does, so this is the input Compute actually sees at
+// --strength s.
+//
+// strengthSamples is the ramp length: enough steps that the peak sample lands close to the
+// analytic maximum, few enough that a Compute call is instant.
+const strengthSamples = 64
+
+func strengthScene(s float64) (sdr, hdr *imaging.Image) {
+	const n = strengthSamples
+	sdr, hdr = imaging.New(n, 1), imaging.New(n, 1)
 	const base = 0.25
 	for p := range n {
 		g0 := 1.5 * float64(p) / float64(n-1)
@@ -70,14 +76,13 @@ func peakRenderedStops(sdr *imaging.Image, gm *GainMap, m Metadata, headroomStop
 // headroom 0.5 and 1.0 stops the old code is flat across the whole strength range; at 3.0
 // stops it saturates and goes flat above s=2. Either flat span trips the check below.
 func TestAppliedStrengthScalesRenderedOutput(t *testing.T) {
-	const W, H = 64, 1
 	strengths := []float64{0.5, 1.0, 2.0, 4.0}
 	for _, headroom := range []float64{0.5, 1.0, 2.0, 3.0} {
 		var prev, prevS float64
 		for i, s := range strengths {
 			o := strengthOpts()
 			o.AppliedStrength = s
-			sdr, hdr := strengthScene(W, H, s)
+			sdr, hdr := strengthScene(s)
 			gm, meta, err := Compute(sdr, hdr, o)
 			if err != nil {
 				t.Fatal(err)
@@ -103,13 +108,12 @@ func TestAppliedStrengthScalesRenderedOutput(t *testing.T) {
 // Strength must scale the rendered result *proportionally*, not merely monotonically:
 // below saturation rendered == min(log2(D)/maxObs1, 1) * s * g0.
 func TestAppliedStrengthIsProportionalBelowSaturation(t *testing.T) {
-	const W, H = 64, 1
 	const headroom = 0.5 // well below the ~1.5-stop capacity, so no clamping
 	ref := 0.0
 	for _, s := range []float64{0.5, 1.0, 2.0, 4.0} {
 		o := strengthOpts()
 		o.AppliedStrength = s
-		sdr, hdr := strengthScene(W, H, s)
+		sdr, hdr := strengthScene(s)
 		gm, meta, err := Compute(sdr, hdr, o)
 		if err != nil {
 			t.Fatal(err)
@@ -129,7 +133,7 @@ func TestAppliedStrengthIsProportionalBelowSaturation(t *testing.T) {
 // At strength 1.0 — and for every value meaning "no normalisation" — the encoder must be
 // bit-for-bit what it was before AppliedStrength existed: CapacityMax == max(MaxLog2).
 func TestAppliedStrengthNeutralValues(t *testing.T) {
-	sdr, hdr := strengthScene(64, 1, 1.0)
+	sdr, hdr := strengthScene(1.0)
 	baseOpts := DefaultOptions()
 	baseOpts.AppliedStrength = 1
 	wantGM, wantMeta, err := Compute(sdr, hdr, baseOpts)
@@ -163,7 +167,7 @@ func TestAppliedStrengthNeutralValues(t *testing.T) {
 // the reconstruction rather than fix the dial.
 func TestAppliedStrengthLeavesContentMaxAlone(t *testing.T) {
 	const s = 4.0
-	sdr, hdr := strengthScene(64, 1, s)
+	sdr, hdr := strengthScene(s)
 	o := strengthOpts()
 	plain, unscaled, err := Compute(sdr, hdr, o) // AppliedStrength defaults to 1
 	if err != nil {
