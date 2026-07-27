@@ -13,6 +13,18 @@
 // LibRaw 0.21.2 exposes raw_inset_crops through libraw_data_t but its
 // adjust_to_raw_inset_crop() is a C++-only method (the C wrapper arrived in 0.22),
 // so the crop is applied here on the decoded buffer.
+//
+// # Scene linearity
+//
+// With [Opts.Linear] the develop is scene-linear — gamma_curve(1,1) is a bit-exact
+// identity — with one documented exception: Opts.Highlight == 2 runs LibRaw's
+// blend_highlights(), which preserves R+G+B but rescales chroma above
+// clip = min_c(65535 * pre_mul[c]). [Meta.LinearLimit] reports that level in the
+// returned image's [0,1] units (0.430-0.489 on the measured samples): below it the
+// develop is exactly linear, above it the blended pixels no longer are. Highlight
+// mode 2 is kept because it reconstructs clipped highlights best for gain-map work;
+// consumers that need to know where "linear" stops being exact should gate on
+// Meta.LinearLimit rather than assume 1.0.
 package raw
 
 /*
@@ -25,6 +37,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/invis/arw2uhdr/internal/imaging"
@@ -103,6 +116,14 @@ type Meta struct {
 	InsetCrop Rect
 	// InsetCropApplied reports whether the returned image is that rectangle.
 	InsetCropApplied bool
+	// LinearLimit is the normalized level up to which the develop is exactly linear.
+	// With Opts.Highlight == 2 (blend) LibRaw rescales chroma above
+	// clip = min_c(65535 * pre_mul[c]); LinearLimit is that clip in the returned
+	// image's [0,1] units (measured 0.430-0.489 on the Sony samples). It is 1.0 for
+	// every other Highlight mode, because none of them alters pixels that the
+	// pipeline would otherwise reproduce linearly below full scale. See the package
+	// doc.
+	LinearLimit float64
 }
 
 // frameGeom is the LibRaw-reported geometry of one decode, in the form
@@ -305,8 +326,37 @@ func Decode(path string, o Opts) (*imaging.Image, *Meta, error) {
 		FullWidth: w, FullHeight: h,
 		InsetCrop:        crop,
 		InsetCropApplied: applied,
+		LinearLimit:      linearLimit(lr, o.Highlight),
 	}
 	return im, meta, nil
+}
+
+// linearLimit reports the normalized level up to which the develop is exactly linear,
+// for the LibRaw handle of a finished dcraw_process.
+//
+// Only highlight mode 2 moves it off full scale: blend_highlights() rescales the
+// chroma of every pixel with a channel above clip = min_c(65535 * pre_mul[c]), so
+// that clip is where linearity ends. The integer truncation and the loop bound
+// (idata.colors, LibRaw's FORCC) mirror blend_highlights() exactly, and scale_colors
+// leaves pre_mul in the state blend_highlights read it in. Modes 0 and 1 pass pixels
+// through untouched, and mode >2's recover_highlights() works from a different,
+// per-channel threshold, so neither is described by this number.
+func linearLimit(lr *C.libraw_data_t, highlight int) float64 {
+	nc := int(lr.idata.colors)
+	// blend_highlights() returns immediately unless colors is 3 or 4.
+	if highlight != 2 || nc < 3 || nc > 4 {
+		return 1
+	}
+	clip := math.MaxInt32
+	for c := range nc {
+		if v := int(65535 * float32(lr.color.pre_mul[c])); v < clip {
+			clip = v
+		}
+	}
+	if clip <= 0 {
+		return 0
+	}
+	return min(float64(clip)/65535, 1)
 }
 
 func strerr(rc C.int) string {

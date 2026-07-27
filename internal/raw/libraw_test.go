@@ -499,3 +499,32 @@ func TestInsetCropMatchesTheCameraJPEG(t *testing.T) {
 		}
 	}
 }
+
+// Meta.LinearLimit is only meaningful for highlight mode 2; every other mode leaves
+// the develop linear all the way to full scale.
+func TestLinearLimit(t *testing.T) {
+	arw := sampleARW(t)
+	dec := func(highlight int) *Meta {
+		t.Helper()
+		o := DefaultOpts()
+		o.Linear, o.HalfSize, o.Highlight = true, true, highlight
+		_, m, err := Decode(arw, o)
+		if err != nil {
+			t.Fatalf("Decode with Highlight=%d: %v", highlight, err)
+		}
+		return m
+	}
+	blend := dec(2).LinearLimit
+	t.Logf("Highlight=2 LinearLimit=%.5f", blend)
+	// Measured across the seven RX100M7A samples: 0.43024 to 0.48855. The bound is
+	// wider than that so a different scene does not fail the test, but tight enough
+	// that a wrong formula (e.g. reporting 1.0, or the un-normalised clip) shows up.
+	if blend < 0.3 || blend > 0.7 {
+		t.Errorf("Highlight=2 LinearLimit = %.5f, want the measured 0.43-0.49 range", blend)
+	}
+	for _, hl := range []int{0, 1, 3, 5} {
+		if got := dec(hl).LinearLimit; got != 1 {
+			t.Errorf("Highlight=%d LinearLimit = %.5f, want 1 (nothing above it is rescaled)", hl, got)
+		}
+	}
+}
