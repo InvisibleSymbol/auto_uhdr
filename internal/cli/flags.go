@@ -27,8 +27,10 @@ const (
 	// maxGainMapScale: gain-map dimensions are (W+sf-1)/sf. Measured at W=8000: sf=65536 already
 	// gives a 1x1 map, and near math.MaxInt the W+sf-1 rounding overflows to a 0x0 one.
 	maxGainMapScale = 1 << 16
-	// maxJobs bounds the batch worker pool. batch's own flag help puts a job at ~1.5 GB at 20 MP,
-	// so this is a sanity cap: without it, a typo silently sizes a pool no machine can run.
+	// maxJobs bounds the batch worker pool. It is a typo guard, not the memory guard -- that
+	// is memory.go's job, and it is a warning rather than a cap for the reasons written down
+	// on jobMemoryWarning. This exists so that `-j 100000` cannot size a pool of goroutines
+	// no machine could ever run before the warning has a chance to be read.
 	maxJobs = 1024
 )
 

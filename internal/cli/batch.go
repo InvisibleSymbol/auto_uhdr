@@ -15,17 +15,37 @@ import (
 	"github.com/invis/arw2uhdr"
 )
 
+// batchFlags holds the batch-only knobs. It exists as a named type for the same reason
+// convertFlags does: so a test can register the flags on its own FlagSet and read back what
+// the defaults resolved to, without going through runBatch and a real conversion. That is the
+// only way to assert that -j's default is *derived* rather than a constant, which is the
+// property the review's finding turns on.
+type batchFlags struct {
+	conv   convertFlags
+	jobs   int
+	outDir string
+	skip   bool
+}
+
+func (b *batchFlags) register(fs *flag.FlagSet, mem memInfo) {
+	b.conv.register(fs)
+	fs.IntVar(&b.jobs, "j", autoJobs(mem), jobsHelp(mem))
+	fs.StringVar(&b.outDir, "o", "", "output directory (default: next to each JPEG)")
+	fs.BoolVar(&b.skip, "skip-existing", false, "skip pairs whose output already exists")
+}
+
 // runBatch implements `arw2uhdr batch`: convert every paired ARW found under the
 // given directories/files, with a bounded worker pool. Failures are logged, not
 // fatal; a summary is printed and a non-zero code returned if any pair failed.
 func runBatch(args []string) error {
 	fs := flag.NewFlagSet("batch", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var cf convertFlags
-	cf.register(fs)
-	jobs := fs.Int("j", 2, "parallel jobs (each needs ~1.5 GB RAM at 20 MP)")
-	outDir := fs.String("o", "", "output directory (default: next to each JPEG)")
-	skip := fs.Bool("skip-existing", false, "skip pairs whose output already exists")
+	// Sampled once and used for the default, the warning and the GC ceiling alike, so the
+	// number the help advertises and the number the warning checks against cannot come from
+	// two different moments of the machine's life.
+	mem := readMemInfo()
+	var bf batchFlags
+	bf.register(fs, mem)
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: arw2uhdr batch [flags] <dir|file>...\n\nflags:\n")
 		fs.PrintDefaults()
@@ -37,16 +57,20 @@ func runBatch(args []string) error {
 	if len(roots) == 0 {
 		return usageErr("batch: missing <dir|file>...")
 	}
-	// The pool size used to be max(*jobs, 1), which turned -j 0 and -j -4 into a silent 1.
-	if *jobs < 1 || *jobs > maxJobs {
-		return usageErr("-j %d out of range: must be in [1, %d]", *jobs, maxJobs)
+	// The pool size used to be max(bf.jobs, 1), which turned -j 0 and -j -4 into a silent 1.
+	if bf.jobs < 1 || bf.jobs > maxJobs {
+		return usageErr("-j %d out of range: must be in [1, %d]", bf.jobs, maxJobs)
 	}
-	opts, err := cf.options()
+	// Before any work starts, and before the pairs are even walked, so the cost is on screen
+	// while there is still time to Ctrl-C it rather than after 40 minutes of a 200-image run.
+	// Silent when the count fits, which for the derived default is every time.
+	warnJobMemory(bf.jobs, mem)
+	opts, err := bf.conv.options()
 	if err != nil {
 		return err
 	}
 
-	pairs, err := discoverPairs(roots, *outDir)
+	pairs, err := discoverPairs(roots, bf.outDir)
 	if err != nil {
 		return inputErr("%v", err)
 	}
@@ -54,17 +78,22 @@ func runBatch(args []string) error {
 		fmt.Println("batch: no ARW+JPEG pairs found")
 		return nil
 	}
-	if *outDir != "" {
-		if err := os.MkdirAll(*outDir, 0o755); err != nil {
+	if bf.outDir != "" {
+		if err := os.MkdirAll(bf.outDir, 0o755); err != nil {
 			return &ExitError{Code: ExitWrite, Message: err.Error()}
 		}
 	}
-	fmt.Printf("batch: %d pair(s), %d job(s)\n", len(pairs), *jobs)
+	fmt.Printf("batch: %d pair(s), %d job(s)\n", len(pairs), bf.jobs)
+
+	// Only now, with work about to start: the GC policy is for the conversions, and the
+	// flag-parsing and directory-walking above have no heap to speak of. Restored on the way
+	// out so nothing observes a process-global left changed.
+	defer tuneGCForBatch()()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, *jobs, *skip)
+	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, bf.jobs, bf.skip)
 	fmt.Printf("batch: done (%s)\n", tally.summary())
 	warnBatchCompat(tally.sample)
 	return tally.exit()
