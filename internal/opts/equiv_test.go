@@ -1,0 +1,305 @@
+package opts
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/gainmap"
+	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/sonylens"
+	"github.com/invis/arw2uhdr/internal/ultrahdr"
+)
+
+// The resolvers in stages.go are a mirror of unexported methods, and a mirror checked by
+// reading is a mirror that drifts — that is how four tools ended up rendering a mode the
+// product had stopped shipping. The tests here check it by execution instead: each one
+// runs the library's own stage (the exported constructor in stages.go, which calls the
+// unexported resolver) beside the same stage configured from this package, on the same
+// input, and compares the output. Nothing about the mapping is restated; if the library
+// changes how it configures a stage, the two outputs stop matching.
+//
+// The configurations below are deliberately non-default in every field the mapping
+// touches, because a mirror that has dropped an assignment still agrees on the defaults.
+
+func equivOptions() []struct {
+	name string
+	o    arw2uhdr.Options
+} {
+	shipped := arw2uhdr.DefaultOptions()
+
+	pushed := arw2uhdr.DefaultOptions()
+	pushed.Mode = arw2uhdr.HDRDevelop
+	pushed.Strength, pushed.Threshold, pushed.RampWidth, pushed.MaxBoost = 1.7, 0.35, 0.2, 2.5
+	pushed.Chroma, pushed.ChromaTrack, pushed.BoostCurve, pushed.RawLift = 0.8, true, 0.7, 0.4
+	pushed.GainMap = arw2uhdr.GainMapLuminance
+	pushed.GainMapScale, pushed.GainMapQuality = 2, 55
+	pushed.NoNeutralize = false
+	pushed.Demosaic = arw2uhdr.DemosaicDHT
+	pushed.Lens, pushed.Vignetting = arw2uhdr.LensDistortion, true
+
+	highlight := arw2uhdr.DefaultOptions()
+	highlight.Mode = arw2uhdr.HDRHighlight
+	highlight.Strength, highlight.MaxBoost = 0.6, 4.0
+
+	return []struct {
+		name string
+		o    arw2uhdr.Options
+	}{
+		{"shipped", shipped},
+		{"pushed", pushed},
+		{"highlight", highlight},
+	}
+}
+
+// testPair returns an SDR-linear base and a RAW-linear frame of the same size, with
+// blown highlights in the raw that the SDR has clipped — the situation every mode is
+// meant to act on, so a mode difference actually shows up in the pixels.
+func testPair(w, h int) (sdr, rawLin *imaging.Image) {
+	sdr, rawLin = imaging.New(w, h), imaging.New(w, h)
+	rng := rand.New(rand.NewSource(1))
+	for y := range h {
+		for x := range w {
+			i := (y*w + x) * 3
+			base := float32(x) / float32(w-1)              // left-to-right ramp
+			hot := float32(math.Max(0, float64(base)*4-2)) // upper half runs into clipping
+			for c := range 3 {
+				tint := 1 + 0.15*float32(c)
+				sdr.Pix[i+c] = min(base*tint+0.02*rng.Float32(), 1)
+				rawLin.Pix[i+c] = base*tint + hot + 0.02*rng.Float32()
+			}
+		}
+	}
+	return sdr, rawLin
+}
+
+func TestHDRBuildMatchesTheLibraryRenderer(t *testing.T) {
+	ctx := context.Background()
+	sdr, rawLin := testPair(64, 48)
+	for _, c := range equivOptions() {
+		t.Run(c.name, func(t *testing.T) {
+			want, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, sdr, rawLin)
+			if err != nil {
+				t.Fatalf("library renderer: %v", err)
+			}
+			got, _, err := hdrbuild.Compute(sdr, rawLin, HDRBuild(c.o))
+			if err != nil {
+				t.Fatalf("hdrbuild.Compute with opts.HDRBuild: %v", err)
+			}
+			if got.W != want.W || got.H != want.H {
+				t.Fatalf("size %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
+			}
+			for i := range want.Pix {
+				if got.Pix[i] != want.Pix[i] {
+					t.Fatalf("sample %d = %v, want %v: opts.HDRBuild no longer configures "+
+						"hdrbuild the way arw2uhdr.Options.hdrOptions does",
+						i, got.Pix[i], want.Pix[i])
+				}
+			}
+		})
+	}
+}
+
+// baseJPEG is a real JPEG for the encoder to wrap; its content does not matter to the
+// mapping, only that both sides get the identical bytes.
+func baseJPEG(t *testing.T, im *imaging.Image) []byte {
+	t.Helper()
+	rgba := image.NewRGBA(image.Rect(0, 0, im.W, im.H))
+	for y := range im.H {
+		for x := range im.W {
+			i := (y*im.W + x) * 3
+			to8 := func(v float32) uint8 { return uint8(min(max(v, 0), 1)*254 + 0.5) }
+			rgba.SetRGBA(x, y, color.RGBA{to8(im.Pix[i]), to8(im.Pix[i+1]), to8(im.Pix[i+2]), 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, rgba, &jpeg.Options{Quality: 92}); err != nil {
+		t.Fatalf("encoding the test base JPEG: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestGainMapAndEncodeMatchTheLibraryEncoder(t *testing.T) {
+	ctx := context.Background()
+	sdr, rawLin := testPair(48, 32)
+	base := baseJPEG(t, sdr)
+
+	for _, c := range equivOptions() {
+		t.Run(c.name, func(t *testing.T) {
+			hdr, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, sdr, rawLin)
+			if err != nil {
+				t.Fatalf("renderer: %v", err)
+			}
+			want, err := arw2uhdr.NewGoEncoder(c.o).Encode(ctx, base, sdr, hdr)
+			if err != nil {
+				t.Fatalf("library encoder: %v", err)
+			}
+
+			gm, meta, err := gainmap.Compute(sdr, hdr, GainMap(c.o))
+			if err != nil {
+				t.Fatalf("gainmap.Compute with opts.GainMap: %v", err)
+			}
+			got, err := ultrahdr.Encode(base, gm, meta, Encode(c.o))
+			if err != nil {
+				t.Fatalf("ultrahdr.Encode with opts.Encode: %v", err)
+			}
+
+			if gm.Channels != want.GainMapChannels {
+				t.Errorf("gain map has %d channels, library produced %d: opts.GainMap "+
+					"disagrees with gainmapOptions about --gainmap", gm.Channels, want.GainMapChannels)
+			}
+			if !bytes.Equal(got, want.Data) {
+				// Length first: a quality difference moves it, a metadata difference
+				// usually does not, and knowing which narrows the mapping field.
+				t.Fatalf("encoded file differs (%d bytes vs the library's %d): opts.GainMap "+
+					"/ opts.Encode no longer configure the encoder the way "+
+					"arw2uhdr.Options.gainmapOptions / encodeOptions do", len(got), len(want.Data))
+			}
+		})
+	}
+}
+
+// samplePath resolves a sample ARW relative to the repo; sample-driven tests skip if it
+// is unavailable. The package lives at <module>/internal/opts and `samples` is a sibling
+// of the module root, so exactly three ".." are needed.
+func samplePath(name string) string {
+	return filepath.Join("..", "..", "..", "samples", name)
+}
+
+// TestSamplePathIsRepoSibling pins samplePath's depth, so an off-by-one in the ".." count
+// makes the sample-driven tests fail rather than skip silently forever.
+func TestSamplePathIsRepoSibling(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	modRoot := wd
+	for {
+		if _, err := os.Stat(filepath.Join(modRoot, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(modRoot)
+		if parent == modRoot {
+			t.Fatalf("no go.mod found above %s", wd)
+		}
+		modRoot = parent
+	}
+	got, err := filepath.Abs(samplePath("DSC01617.ARW"))
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	if want := filepath.Join(filepath.Dir(modRoot), "samples", "DSC01617.ARW"); got != want {
+		t.Fatalf("samplePath resolves to %s, want %s", got, want)
+	}
+}
+
+func requireSample(t *testing.T, name string) string {
+	t.Helper()
+	p := samplePath(name)
+	if _, err := os.Stat(p); err != nil {
+		t.Skipf("sample %s not present", p)
+	}
+	return p
+}
+
+// Warp's mapping is checked against the library's corrector on real lens parameters:
+// ReadARW is cheap (it reads metadata, not pixels), so the image warped through it can be
+// a synthetic one and the test still exercises the configuration that matters.
+func TestWarpMatchesTheLibraryCorrector(t *testing.T) {
+	p := requireSample(t, "DSC01617.ARW")
+	cp, err := sonylens.ReadARW(p)
+	if err != nil {
+		t.Fatalf("ReadARW: %v", err)
+	}
+	if !cp.HasDistortion {
+		t.Skipf("%s carries no distortion profile", p)
+	}
+	src, _ := testPair(96, 64)
+	ctx := context.Background()
+
+	for _, c := range equivOptions() {
+		t.Run(c.name, func(t *testing.T) {
+			if c.o.Lens == arw2uhdr.LensOff {
+				t.Skip("the corrector is disabled, so there is no warp config to compare")
+			}
+			want, err := arw2uhdr.NewEmbeddedLensCorrector(c.o).Correct(ctx, src.Clone(), p)
+			if err != nil {
+				t.Fatalf("library corrector: %v", err)
+			}
+			got := sonylens.Warp(src.Clone(), cp, Warp(c.o))
+			if got.W != want.W || got.H != want.H {
+				t.Fatalf("size %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
+			}
+			for i := range want.Pix {
+				if got.Pix[i] != want.Pix[i] {
+					t.Fatalf("sample %d = %v, want %v: opts.Warp no longer configures "+
+						"sonylens the way arw2uhdr.Options.warpConfig does",
+						i, got.Pix[i], want.Pix[i])
+				}
+			}
+		})
+	}
+}
+
+// The decode is the slow one — two full LibRaw develops of a 20 MB file per configuration —
+// so it runs only outside -short, and only once per distinct decode setup: Raw() reads
+// nothing from the options but Demosaic, so configurations that resolve to the same
+// raw.Opts would re-prove the same thing.
+func TestRawMatchesTheLibraryDecoder(t *testing.T) {
+	if testing.Short() {
+		t.Skip("full raw decode")
+	}
+	p := requireSample(t, "DSC01617.ARW")
+	ctx := context.Background()
+
+	seen := map[raw.Opts]bool{}
+	for _, c := range equivOptions() {
+		if seen[Raw(c.o)] {
+			continue
+		}
+		seen[Raw(c.o)] = true
+		t.Run(c.name, func(t *testing.T) {
+			want, wmeta, err := arw2uhdr.NewLibRawDecoder(c.o).Decode(ctx, p)
+			if err != nil {
+				t.Fatalf("library decoder: %v", err)
+			}
+			got, gmeta, err := raw.Decode(p, Raw(c.o))
+			if err != nil {
+				t.Fatalf("raw.Decode with opts.Raw: %v", err)
+			}
+			if *gmeta != *wmeta {
+				t.Fatalf("metadata %+v, want %+v", *gmeta, *wmeta)
+			}
+			if got.W != want.W || got.H != want.H {
+				t.Fatalf("size %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
+			}
+			if !bytes.Equal(f32bytes(got.Pix), f32bytes(want.Pix)) {
+				t.Fatalf("decoded pixels differ: opts.Raw no longer configures LibRaw the "+
+					"way arw2uhdr.Options.rawOpts does (demosaic %d vs the library's)",
+					Raw(c.o).Demosaic)
+			}
+		})
+	}
+}
+
+// f32bytes lets a 60-megapixel comparison go through one bytes.Equal instead of 60 million
+// interpreted iterations. NaN never appears in a LibRaw develop, so bitwise equality is
+// the right test here and a stricter one than ==.
+func f32bytes(p []float32) []byte {
+	b := make([]byte, 0, len(p)*4)
+	for _, v := range p {
+		u := math.Float32bits(v)
+		b = append(b, byte(u), byte(u>>8), byte(u>>16), byte(u>>24))
+	}
+	return b
+}
