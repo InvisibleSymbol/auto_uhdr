@@ -54,6 +54,16 @@ type Options struct {
 	// is the difference between libultrahdr reading the file and rejecting it. See
 	// [Compatibility] and the notes in iso21496.go.
 	NoISO21496 bool
+
+	// ICCProfile is an ICC profile to attach to the base image, as raw profile bytes
+	// (the contents of a .icc file, not a JPEG segment).
+	//
+	// It is only used when the base JPEG carries no profile of its own; a base that
+	// already has one is left untouched, because its embedded profile describes the pixels
+	// that are actually there and a caller-supplied one is at best a guess about them.
+	// Nil means "attach nothing", which leaves an untagged base untagged — readers then
+	// assume sRGB, which is what a camera JPEG almost always is.
+	ICCProfile []byte
 }
 
 // DefaultOptions returns spec-reasonable defaults.
@@ -93,9 +103,16 @@ func Encode(baseJPEG []byte, gm *gainmap.GainMap, meta gainmap.Metadata, o Optio
 	primXMP := app1XMP(primaryGContainerXMP(len(gmFinal)))
 	mpf, f := buildMPF()
 
-	// 3) splice into the base JPEG in libultrahdr's order — XMP, ISO, MPF — and remember
-	//    where the MPF landed so its offsets can be patched.
+	// 3) splice into the base JPEG in libultrahdr's order — XMP, ICC, ISO, MPF — and
+	//    remember where the MPF landed so its offsets can be patched.
 	primSegs := [][]byte{primXMP}
+	if len(o.ICCProfile) > 0 && !hasICCProfile(baseJPEG) {
+		icc, err := iccSegments(o.ICCProfile)
+		if err != nil {
+			return nil, err
+		}
+		primSegs = append(primSegs, icc...)
+	}
 	if !o.NoISO21496 {
 		primSegs = append(primSegs, isoPrimarySegment())
 	}
@@ -148,7 +165,7 @@ func encodeGainMapJPEG(gm *gainmap.GainMap, quality int) ([]byte, error) {
 
 // insertSegments returns a copy of base with the given marker segments inserted after the leading
 // APPn block (before the first non-APPn marker), dropping any existing XMP (APP1), MPF (APP2) or
-// ISO 21496-1 (APP2) segments — all three describe a previous encode. Anything else is kept.
+// ISO 21496-1 (APP2) segments — all three describe a previous encode. Any ICC profile is kept.
 // It also returns the absolute start offset of each inserted segment.
 func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 	if len(base) < 2 || base[0] != 0xFF || base[1] != 0xD8 {
@@ -211,7 +228,8 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 		}
 		seg := base[i:end]
 		// A stale XMP, MPF or ISO block describes the previous encode and would contradict
-		// the one being written.
+		// the one being written. An ICC profile is not in that set: it describes the base
+		// image's pixels, which this encode does not touch.
 		drop := isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker) || isISOSeg(seg, marker))
 		if !drop {
 			out = append(out, seg...)
