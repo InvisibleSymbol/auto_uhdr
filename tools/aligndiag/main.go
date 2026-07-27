@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
@@ -31,14 +33,17 @@ func main() {
 	}
 	arw, jpgPath, out := flag.Arg(0), flag.Arg(1), flag.Arg(2)
 
-	ro := raw.DefaultOpts()
-	ro.Linear = true
+	// The shipped decode and warp, so what this compares against the JPEG is the frame the
+	// converter would have aligned — the vendor inset crop included, which is the thing that
+	// decides whether the two line up at all. -hl is the one deliberate departure.
+	shipped := arw2uhdr.DefaultOptions()
+	ro := opts.Raw(shipped)
 	ro.Highlight = *hl
 	img, meta, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
 	must(err)
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(jpgPath)
 	must(err)
 	sdrLin := imaging.New(jpg.W, jpg.H)

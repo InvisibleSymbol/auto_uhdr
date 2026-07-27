@@ -22,10 +22,10 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
@@ -40,12 +40,12 @@ func main() {
 	arw, jpgPath, out := flag.Arg(0), flag.Arg(1), flag.Arg(2)
 	shipped.Threshold, shipped.Strength = *threshold, *strength
 
-	ro := toolopts.Raw(shipped)
+	ro := opts.Raw(shipped)
 	img, _, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
 	must(err)
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(jpgPath)
 	must(err)
 	sdrLin := imaging.New(jpg.W, jpg.H)
@@ -59,11 +59,11 @@ func main() {
 	// legacy JPEG-anchored highlight recovery + synthetic display boost
 	oH := shipped
 	oH.Mode = arw2uhdr.HDRHighlight
-	hdrH, _ := hdrbuild.Build(sdrLin, rawA, toolopts.HDRBuild(oH))
+	hdrH, _ := hdrbuild.Build(sdrLin, rawA, opts.HDRBuild(oH))
 	// shipped default: raw-luminance-driven, JPEG-gated
-	hdrR, _ := hdrbuild.Build(sdrLin, rawA, toolopts.HDRBuild(shipped))
+	hdrR, _ := hdrbuild.Build(sdrLin, rawA, opts.HDRBuild(shipped))
 
-	gmOpt := toolopts.GainMap(shipped)
+	gmOpt := opts.GainMap(shipped)
 	gmOpt.ScaleFactor = 1 // full-res: show the true detail
 	gmH, _, _ := gainmap.Compute(sdrLin, hdrH, gmOpt)
 	gmR, _, _ := gainmap.Compute(sdrLin, hdrR, gmOpt)

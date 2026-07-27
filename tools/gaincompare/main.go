@@ -20,10 +20,10 @@ import (
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
 )
 
 func main() {
@@ -34,12 +34,12 @@ func main() {
 	arw, jpgPath, out := os.Args[1], os.Args[2], os.Args[3]
 	shipped := arw2uhdr.DefaultOptions()
 
-	ro := toolopts.Raw(shipped)
+	ro := opts.Raw(shipped)
 	img, _, err := raw.Decode(arw, ro)
 	must(err)
 	cp, err := sonylens.ReadARW(arw)
 	must(err)
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(jpgPath)
 	must(err)
 	sdrLin := imaging.New(jpg.W, jpg.H)
@@ -51,11 +51,11 @@ func main() {
 	rawA = aff.Apply(rawA, jpg.W, jpg.H)
 
 	// The shipped render, with only the chroma dial swept below.
-	base := toolopts.HDRBuild(shipped)
+	base := opts.HDRBuild(shipped)
 
 	// Full-res + per-channel so the panels show the real per-channel gain, and no
 	// highlight neutralization so it cannot hide the dial under comparison.
-	gmOpt := toolopts.GainMap(shipped)
+	gmOpt := opts.GainMap(shipped)
 	gmOpt.MultiChannel = true
 	gmOpt.ScaleFactor = 1
 	gmOpt.NeutralizeHighlights = false

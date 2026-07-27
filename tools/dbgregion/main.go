@@ -11,8 +11,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/imaging"
+	"github.com/invis/arw2uhdr/internal/opts"
 	"github.com/invis/arw2uhdr/internal/raw"
 	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
@@ -29,14 +31,17 @@ func main() {
 	cx, cy, cw, ch := reg.x, reg.y, reg.w, reg.h
 	prefix := a[7]
 
-	o := raw.DefaultOpts()
-	o.Linear = true
+	// The shipped decode and warp: the numbers printed here are meant to explain a cast in
+	// converted output, so they have to come from the frame the converter itself develops.
+	// DBG_HIGHLIGHT is the one deliberate departure.
+	shipped := arw2uhdr.DefaultOptions()
+	o := opts.Raw(shipped)
 	o.Highlight = highlightMode()
 	img, _, err := raw.Decode(a[1], o)
 	must(err)
 	cp, err := sonylens.ReadARW(a[1])
 	must(err)
-	warped := sonylens.Warp(img, cp, sonylens.DefaultWarp())
+	warped := sonylens.Warp(img, cp, opts.Warp(shipped))
 	jpg, err := imaging.LoadImage(a[2])
 	must(err)
 	must(reg.check(jpg.W, jpg.H))

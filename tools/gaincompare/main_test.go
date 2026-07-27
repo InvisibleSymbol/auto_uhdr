@@ -6,7 +6,7 @@ import (
 	"github.com/invis/arw2uhdr"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/imaging"
-	"github.com/invis/arw2uhdr/tools/internal/toolopts"
+	"github.com/invis/arw2uhdr/internal/opts"
 )
 
 func panelImg(w, h int, id float32) *imaging.Image {
@@ -101,7 +101,7 @@ func TestOrientRotatesTheRightWay(t *testing.T) {
 // that everything else is the shipped configuration.
 func TestTheSweepBaseIsTheShippedRender(t *testing.T) {
 	shipped := arw2uhdr.DefaultOptions()
-	base := toolopts.HDRBuild(shipped)
+	base := opts.HDRBuild(shipped)
 	a, b := base, base
 	a.ChromaStrength, a.ChromaTrack = 0.3, false
 	b.ChromaStrength, b.ChromaTrack = 1.0, true
