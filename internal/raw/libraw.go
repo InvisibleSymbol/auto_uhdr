@@ -1,4 +1,18 @@
 // Package raw decodes Sony ARW (and other) raw files to a float image via LibRaw (cgo).
+//
+// # Vendor inset crop
+//
+// A Sony ARW stores a few more pixels than the camera is willing to show: LibRaw
+// reports raw_inset_crops[0] = 5472x3648 at (12,12) inside the 5496x3672 frame it
+// decodes, and the camera JPEG is exactly the 5472x3648 inset. [Opts.ApplyInsetCrop]
+// (on by default) discards that border so the decode is already the vendor-intended
+// active area; without it, resizing the full frame onto the JPEG grid stretches the
+// discarded border into the picture and misaligns the two by 8-11 px on the measured
+// samples. [Meta.InsetCrop] reports the rectangle either way.
+//
+// LibRaw 0.21.2 exposes raw_inset_crops through libraw_data_t but its
+// adjust_to_raw_inset_crop() is a C++-only method (the C wrapper arrived in 0.22),
+// so the crop is applied here on the decoded buffer.
 package raw
 
 /*
@@ -51,19 +65,119 @@ type Opts struct {
 	Flip        int
 	HalfSize    bool // half-resolution decode (fast)
 	NoAutoScale bool // keep raw scaling (advanced)
+	// ApplyInsetCrop crops the decoded frame to the vendor's inset crop rectangle
+	// (LibRaw raw_inset_crops[0]) — the active area the camera itself renders, and
+	// the one the camera JPEG covers. Default true (see the package doc); turn it
+	// off only to inspect the full decoded sensor area. When the file declares no
+	// usable inset crop the decode is returned uncropped either way.
+	ApplyInsetCrop bool
 }
 
 // DefaultOpts returns sensible defaults for matching a camera JPEG.
 func DefaultOpts() Opts {
-	return Opts{Linear: false, UseCameraWB: true, OutputColor: ColorSRGB, Demosaic: DemosaicAHD, Highlight: 0, Flip: 0}
+	return Opts{
+		Linear: false, UseCameraWB: true, OutputColor: ColorSRGB,
+		Demosaic: DemosaicAHD, Highlight: 0, Flip: 0, ApplyInsetCrop: true,
+	}
 }
+
+// Rect is a pixel rectangle: W×H with its top-left corner at (X,Y).
+type Rect struct{ X, Y, W, H int }
+
+// Empty reports whether r covers no pixels.
+func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
 
 // Meta carries basic decode metadata.
 type Meta struct {
 	Make, Model   string
-	Width, Height int
+	Width, Height int // dimensions of the returned image (after any inset crop)
 	Bits, Colors  int
+
+	// FullWidth/FullHeight are the decoded frame's dimensions before the inset crop.
+	// They equal Width/Height when no crop was applied.
+	FullWidth, FullHeight int
+	// InsetCrop is the vendor's active-area rectangle (LibRaw raw_inset_crops[0]),
+	// expressed in the coordinates of the *uncropped* decoded frame — i.e. already
+	// mapped through the decode's flip and half-size scaling. Empty when the file
+	// declares none.
+	InsetCrop Rect
+	// InsetCropApplied reports whether the returned image is that rectangle.
+	InsetCropApplied bool
 }
+
+// frameGeom is the LibRaw-reported geometry of one decode, in the form
+// [frameGeom.mapInset] needs to place the vendor inset crop in the returned frame.
+type frameGeom struct {
+	RawW, RawH   int // sizes.raw_width / raw_height: the whole sensor readout
+	Left, Top    int // sizes.left_margin / top_margin: where the decoded frame sits in it
+	FullW, FullH int // sizes.width / height at full resolution, before any flip
+	Flip         int // sizes.flip, as copy_mem_image applies it
+	OutW, OutH   int // dimensions of the frame LibRaw actually returned
+}
+
+// insetCropAbsent is what LibRaw leaves in cleft/ctop when a file declares no inset
+// crop; the fields are ushort, so this is their maximum.
+const insetCropAbsent = 0xffff
+
+// insetCropMinFrac is the smallest fraction of the frame an inset crop may claim
+// before it is treated as a bogus value rather than an active area. It is the
+// default maxcrop of LibRaw's own adjust_to_raw_inset_crop().
+const insetCropMinFrac = 0.55
+
+// mapInset places inset — LibRaw's raw_inset_crops[i], given in raw sensor
+// coordinates — in the coordinates of the returned frame, accounting for the decoded
+// frame's margins, any half-size shrink, and the flip copy_mem_image applies. It
+// returns the zero [Rect] when the file declares no usable inset crop, applying the
+// same acceptance test as adjust_to_raw_inset_crop().
+func (g frameGeom) mapInset(inset Rect) Rect {
+	if g.FullW <= 0 || g.FullH <= 0 || g.OutW <= 0 || g.OutH <= 0 {
+		return Rect{}
+	}
+	if inset.Empty() || inset.X >= insetCropAbsent || inset.Y >= insetCropAbsent ||
+		inset.X+inset.W > g.RawW || inset.Y+inset.H > g.RawH ||
+		inset.W < int(float64(g.FullW)*insetCropMinFrac) ||
+		inset.H < int(float64(g.FullH)*insetCropMinFrac) {
+		return Rect{}
+	}
+	// Into the decoded frame's own coordinates, clipped to it.
+	x0, y0 := inset.X-g.Left, inset.Y-g.Top
+	x1, y1 := min(x0+inset.W, g.FullW), min(y0+inset.H, g.FullH)
+	x0, y0 = max(x0, 0), max(y0, 0)
+	if x1 <= x0 || y1 <= y0 {
+		return Rect{}
+	}
+	// Pre-flip dimensions of the returned frame: copy_mem_image swaps the axes for
+	// flip&4, and a half-size decode has already shrunk both.
+	preW, preH := g.OutW, g.OutH
+	if g.Flip&4 != 0 {
+		preW, preH = preH, preW
+	}
+	x0, x1 = scaleAxis(x0, preW, g.FullW), scaleAxis(x1, preW, g.FullW)
+	y0, y1 = scaleAxis(y0, preH, g.FullH), scaleAxis(y1, preH, g.FullH)
+	w, h := x1-x0, y1-y0
+	if w <= 0 || h <= 0 {
+		return Rect{}
+	}
+	// Invert flip_index (which maps destination to source): mirror inside the
+	// pre-flip frame, then swap the axes.
+	if g.Flip&1 != 0 {
+		x0 = preW - x0 - w
+	}
+	if g.Flip&2 != 0 {
+		y0 = preH - y0 - h
+	}
+	if g.Flip&4 != 0 {
+		x0, y0, w, h = y0, x0, h, w
+	}
+	if x0 < 0 || y0 < 0 || x0+w > g.OutW || y0+h > g.OutH {
+		return Rect{}
+	}
+	return Rect{X: x0, Y: y0, W: w, H: h}
+}
+
+// scaleAxis rescales a coordinate from a full-resolution axis of length from to the
+// returned frame's axis of length to, rounding to nearest.
+func scaleAxis(v, to, from int) int { return (v*to + from/2) / from }
 
 // Decode develops the raw at path into a float32 RGB image.
 //
@@ -107,9 +221,25 @@ func Decode(path string, o Opts) (*imaging.Image, *Meta, error) {
 	if rc := C.libraw_unpack(lr); rc != 0 {
 		return nil, nil, fmt.Errorf("unpack: %s", strerr(rc))
 	}
+
+	// Read the geometry now: dcraw_process shrinks sizes.width/height for a half-size
+	// decode, so this is the last point at which they are the full-resolution frame
+	// the raw_inset_crops rectangle has to be related to.
+	geom := frameGeom{
+		RawW:  int(lr.sizes.raw_width),
+		RawH:  int(lr.sizes.raw_height),
+		Left:  int(lr.sizes.left_margin),
+		Top:   int(lr.sizes.top_margin),
+		FullW: int(lr.sizes.width),
+		FullH: int(lr.sizes.height),
+	}
+	ic := lr.sizes.raw_inset_crops[0]
+	inset := Rect{X: int(ic.cleft), Y: int(ic.ctop), W: int(ic.cwidth), H: int(ic.cheight)}
+
 	if rc := C.libraw_dcraw_process(lr); rc != 0 {
 		return nil, nil, fmt.Errorf("dcraw_process: %s", strerr(rc))
 	}
+	geom.Flip = int(lr.sizes.flip) // dcraw_process overwrites this with user_flip
 
 	var errc C.int
 	pi := C.libraw_dcraw_make_mem_image(lr, &errc)
@@ -123,33 +253,58 @@ func Decode(path string, o Opts) (*imaging.Image, *Meta, error) {
 	if colors != 3 {
 		return nil, nil, fmt.Errorf("unexpected colors=%d (want 3)", colors)
 	}
+	if bits != 8 && bits != 16 {
+		return nil, nil, fmt.Errorf("unexpected bits=%d", bits)
+	}
+	if want := w * h * colors * bits / 8; n < want {
+		return nil, nil, fmt.Errorf("short image buffer: %d bytes for %dx%d@%d (want %d)", n, w, h, bits, want)
+	}
+	geom.OutW, geom.OutH = w, h
+	crop := geom.mapInset(inset)
+	// The rectangle to copy out: the inset crop when it is wanted and usable, else
+	// the whole decoded frame.
+	out := Rect{W: w, H: h}
+	applied := o.ApplyInsetCrop && !crop.Empty()
+	if applied {
+		out = crop
+	}
+
 	// Copy the LibRaw-owned buffer into Go memory before we release it.
 	// gocritic analyses the cgo-expanded form of this line and misreads it (it reports
 	// underef here, and dupSubExpr if the expression is spelled &pi.data instead); both
 	// are false positives on the standard cgo flexible-array idiom.
 	buf := C.GoBytes(unsafe.Pointer(&pi.data[0]), C.int(n)) //nolint:gocritic // cgo flexible-array member
 
-	im := imaging.New(w, h)
+	im := imaging.New(out.W, out.H)
+	row := out.W * 3 // samples per output row; the source stride is w*3
 	switch bits {
 	case 16:
 		const inv = 1.0 / 65535.0
 		// interleaved RGB, host byte order (little-endian on amd64)
-		for i := range w * h * 3 {
-			im.Pix[i] = float32(float64(uint16(buf[2*i])|uint16(buf[2*i+1])<<8) * inv)
+		for y := range out.H {
+			src, dst := ((out.Y+y)*w+out.X)*3*2, y*row
+			for i := range row {
+				im.Pix[dst+i] = float32(float64(uint16(buf[src+2*i])|uint16(buf[src+2*i+1])<<8) * inv)
+			}
 		}
 	case 8:
 		const inv = 1.0 / 255.0
-		for i := range w * h * 3 {
-			im.Pix[i] = float32(float64(buf[i]) * inv)
+		for y := range out.H {
+			src, dst := ((out.Y+y)*w+out.X)*3, y*row
+			for i := range row {
+				im.Pix[dst+i] = float32(float64(buf[src+i]) * inv)
+			}
 		}
-	default:
-		return nil, nil, fmt.Errorf("unexpected bits=%d", bits)
 	}
 
 	meta := &Meta{
 		Make:  C.GoString(&lr.idata.make[0]),
 		Model: C.GoString(&lr.idata.model[0]),
-		Width: w, Height: h, Bits: bits, Colors: colors,
+		Width: out.W, Height: out.H, Bits: bits, Colors: colors,
+
+		FullWidth: w, FullHeight: h,
+		InsetCrop:        crop,
+		InsetCropApplied: applied,
 	}
 	return im, meta, nil
 }

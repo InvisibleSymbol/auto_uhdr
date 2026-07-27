@@ -111,6 +111,7 @@ func TestDefaultOpts(t *testing.T) {
 		{"Flip", o.Flip, 0, "sensor-native; anything else misaligns portrait frames against their JPEG"},
 		{"HalfSize", o.HalfSize, false, "full resolution by default"},
 		{"NoAutoScale", o.NoAutoScale, false, "auto scaling on by default"},
+		{"ApplyInsetCrop", o.ApplyInsetCrop, true, "the decode must cover the same area as the camera JPEG"},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -164,9 +165,10 @@ func TestDecodeSampleARW(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	// DSC01617.ARW is a 5496x3672 RX100M7A frame; half-size is exactly half of each.
-	if im.W != 2748 || im.H != 1836 {
-		t.Errorf("half-size dims = %dx%d, want 2748x1836", im.W, im.H)
+	// DSC01617.ARW decodes to 5496x3672 and its vendor inset crop is 5472x3648;
+	// half-size halves both, so the cropped half-size decode is 2736x1824.
+	if im.W != 2736 || im.H != 1824 {
+		t.Errorf("half-size dims = %dx%d, want 2736x1824", im.W, im.H)
 	}
 	if len(im.Pix) != im.W*im.H*3 {
 		t.Fatalf("len(Pix)=%d, want W*H*3=%d", len(im.Pix), im.W*im.H*3)
@@ -240,8 +242,8 @@ func TestHalfSizeHalvesDimensions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full decode: %v", err)
 	}
-	if fi.W != 5496 || fi.H != 3672 {
-		t.Errorf("full dims = %dx%d, want 5496x3672", fi.W, fi.H)
+	if fi.W != 5472 || fi.H != 3648 {
+		t.Errorf("full dims = %dx%d, want the 5472x3648 inset crop", fi.W, fi.H)
 	}
 	if fm.Width != fi.W || fm.Height != fi.H {
 		t.Errorf("meta %dx%d disagrees with image %dx%d", fm.Width, fm.Height, fi.W, fi.H)
@@ -347,6 +349,153 @@ func TestDemosaicOptionReachesLibRaw(t *testing.T) {
 	for i := range ahd {
 		if ahd[i] != ahd2[i] {
 			t.Fatalf("two AHD decodes differ at %d: %v vs %v", i, ahd[i], ahd2[i])
+		}
+	}
+}
+
+// mapInset is pure geometry, so it can be pinned exactly without a decode. The RX100
+// numbers are what LibRaw reports for the samples: a 5504x3672 sensor readout with a
+// 5496x3672 decoded frame at zero margins and a 5472x3648 inset crop at (12,12).
+func TestMapInset(t *testing.T) {
+	rx100 := frameGeom{RawW: 5504, RawH: 3672, FullW: 5496, FullH: 3672, OutW: 5496, OutH: 3672}
+	inset := Rect{X: 12, Y: 12, W: 5472, H: 3648}
+	cases := []struct {
+		name  string
+		geom  frameGeom
+		inset Rect
+		want  Rect
+	}{
+		{"full size, no flip", rx100, inset, Rect{X: 12, Y: 12, W: 5472, H: 3648}},
+		{
+			// half_size shrinks the returned frame but not raw_inset_crops.
+			"half size", func() frameGeom { g := rx100; g.OutW, g.OutH = 2748, 1836; return g }(),
+			inset, Rect{X: 6, Y: 6, W: 2736, H: 1824},
+		},
+		{
+			"flip 3 (180)", func() frameGeom { g := rx100; g.Flip = 3; return g }(),
+			// Symmetric borders, so a 180-degree turn leaves the rectangle where it was.
+			inset, Rect{X: 12, Y: 12, W: 5472, H: 3648},
+		},
+		{
+			"flip 6 (90 CW)", func() frameGeom { g := rx100; g.Flip, g.OutW, g.OutH = 6, 3672, 5496; return g }(),
+			inset, Rect{X: 12, Y: 12, W: 3648, H: 5472},
+		},
+		{
+			"flip 5 (90 CCW)", func() frameGeom { g := rx100; g.Flip, g.OutW, g.OutH = 5, 3672, 5496; return g }(),
+			inset, Rect{X: 12, Y: 12, W: 3648, H: 5472},
+		},
+		{
+			// Asymmetric margins and an off-centre crop: the only case that can tell
+			// a correct flip from a lucky one.
+			"flip 6, off-centre crop",
+			frameGeom{RawW: 100, RawH: 80, Left: 4, Top: 2, FullW: 90, FullH: 70, Flip: 6, OutW: 70, OutH: 90},
+			Rect{X: 14, Y: 12, W: 60, H: 50},
+			// In frame coordinates the crop is (10,10)+60x50, so rows 10..59 and
+			// columns 10..69. A clockwise turn sends source row r to column 69-r and
+			// source column c to row c: columns 10..59, rows 10..69.
+			Rect{X: 10, Y: 10, W: 50, H: 60},
+		},
+		{
+			"non-zero margins",
+			frameGeom{RawW: 100, RawH: 80, Left: 4, Top: 2, FullW: 90, FullH: 70, OutW: 90, OutH: 70},
+			Rect{X: 14, Y: 12, W: 60, H: 50}, Rect{X: 10, Y: 10, W: 60, H: 50},
+		},
+		{"absent (0xffff sentinel)", rx100, Rect{X: 0xffff, Y: 0xffff, W: 5472, H: 3648}, Rect{}},
+		{"absent (zero size)", rx100, Rect{}, Rect{}},
+		{"outside the sensor", rx100, Rect{X: 12, Y: 12, W: 5500, H: 3648}, Rect{}},
+		{"implausibly small", rx100, Rect{X: 12, Y: 12, W: 2000, H: 3648}, Rect{}},
+		{"degenerate frame", frameGeom{RawW: 5504, RawH: 3672}, inset, Rect{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.geom.mapInset(c.inset); got != c.want {
+				t.Errorf("mapInset(%+v) on %+v = %+v, want %+v", c.inset, c.geom, got, c.want)
+			}
+		})
+	}
+}
+
+// Whatever mapInset returns must be a rectangle that can actually be copied out of
+// the returned frame: the crop loop in Decode indexes the buffer without further
+// bounds checks.
+func TestMapInsetStaysInsideTheFrame(t *testing.T) {
+	for flip := range 8 {
+		for _, half := range []bool{false, true} {
+			g := frameGeom{RawW: 5504, RawH: 3672, FullW: 5496, FullH: 3672, Flip: flip}
+			g.OutW, g.OutH = g.FullW, g.FullH
+			if half {
+				g.OutW, g.OutH = 2748, 1836
+			}
+			if flip&4 != 0 {
+				g.OutW, g.OutH = g.OutH, g.OutW
+			}
+			got := g.mapInset(Rect{X: 12, Y: 12, W: 5472, H: 3648})
+			if got.Empty() {
+				t.Errorf("flip=%d half=%v: no crop", flip, half)
+				continue
+			}
+			if got.X < 0 || got.Y < 0 || got.X+got.W > g.OutW || got.Y+got.H > g.OutH {
+				t.Errorf("flip=%d half=%v: %+v escapes the %dx%d frame", flip, half, got, g.OutW, g.OutH)
+			}
+			// A flip is a rigid motion: the area must survive it.
+			if got.W*got.H != 5472*3648/map[bool]int{false: 1, true: 4}[half] {
+				t.Errorf("flip=%d half=%v: %+v has the wrong area", flip, half, got)
+			}
+		}
+	}
+}
+
+// The point of the crop: the decode must come out at exactly the camera JPEG's pixel
+// dimensions, so that resizing it onto the JPEG grid is a no-op rather than a stretch.
+func TestInsetCropMatchesTheCameraJPEG(t *testing.T) {
+	arw := sampleARW(t)
+	o := DefaultOpts()
+	o.HalfSize = true
+	cropped, cm, err := Decode(arw, o)
+	if err != nil {
+		t.Fatalf("cropped decode: %v", err)
+	}
+	o.ApplyInsetCrop = false
+	full, fm, err := Decode(arw, o)
+	if err != nil {
+		t.Fatalf("full decode: %v", err)
+	}
+
+	// DSC01617.ARW's JPEG is 5472x3648; halved that is 2736x1824.
+	if cropped.W != 2736 || cropped.H != 1824 {
+		t.Errorf("cropped dims = %dx%d, want 2736x1824 (half the camera JPEG)", cropped.W, cropped.H)
+	}
+	if full.W != 2748 || full.H != 1836 {
+		t.Errorf("uncropped dims = %dx%d, want 2748x1836", full.W, full.H)
+	}
+	if !cm.InsetCropApplied || fm.InsetCropApplied {
+		t.Errorf("InsetCropApplied = %v (cropped) / %v (uncropped), want true/false",
+			cm.InsetCropApplied, fm.InsetCropApplied)
+	}
+	// The rectangle is reported the same either way: it describes the decoded frame,
+	// not the returned one.
+	want := Rect{X: 6, Y: 6, W: 2736, H: 1824}
+	if cm.InsetCrop != want || fm.InsetCrop != want {
+		t.Errorf("InsetCrop = %+v / %+v, want %+v", cm.InsetCrop, fm.InsetCrop, want)
+	}
+	if cm.FullWidth != full.W || cm.FullHeight != full.H {
+		t.Errorf("cropped meta Full = %dx%d, want the uncropped %dx%d",
+			cm.FullWidth, cm.FullHeight, full.W, full.H)
+	}
+	if cm.Width != cropped.W || cm.Height != cropped.H {
+		t.Errorf("meta %dx%d disagrees with image %dx%d", cm.Width, cm.Height, cropped.W, cropped.H)
+	}
+
+	// And the crop must be a plain window on the full decode, not a resample: every
+	// pixel has to match bit for bit.
+	for y := range cropped.H {
+		for x := range cropped.W {
+			r, g, b := cropped.At(x, y)
+			fr, fg, fb := full.At(x+want.X, y+want.Y)
+			if r != fr || g != fg || b != fb {
+				t.Fatalf("pixel (%d,%d) = %v,%v,%v but full (%d,%d) = %v,%v,%v",
+					x, y, r, g, b, x+want.X, y+want.Y, fr, fg, fb)
+			}
 		}
 	}
 }
