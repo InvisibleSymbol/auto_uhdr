@@ -251,6 +251,22 @@ func TestWarpMatchesTheLibraryCorrector(t *testing.T) {
 	}
 }
 
+// This is the one comparison in the file that tolerates a difference, and only because
+// LibRaw's DHT interpolator is not bit-reproducible: it is OpenMP-parallelised, and a few
+// samples come out depending on how the threads were scheduled. Measured here on
+// DSC01617.ARW — six decodes down one code path with identical options — two of the five
+// repeats disagreed with the first on 53 of 59,885,568 samples (8.9e-7 of them) by at most
+// 1.05e-3, and the other three were bit-identical; under OMP_NUM_THREADS=1 all six agreed
+// exactly. AHD is reproducible either way, so only the pushed configuration is affected.
+//
+// The tolerance is far too narrow to hide the drift this test exists to catch — swapping
+// only the demosaic moves 96.6% of the samples by up to 0.377 — and the cross-check at the
+// end measures that gap on the run's own decodes rather than asking anyone to trust it.
+const (
+	decodeNoiseFrac = 1e-4 // 113x the measured noise, ~4 orders of magnitude under a drift
+	decodeNoiseMax  = 1e-2 // 10x the measured noise, 38x under a drift
+)
+
 // The decode is the slow one — two full LibRaw develops of a 20 MB file per configuration —
 // so it runs only outside -short, and only once per distinct decode setup: Raw() reads
 // nothing from the options but Demosaic, so configurations that resolve to the same
@@ -262,6 +278,12 @@ func TestRawMatchesTheLibraryDecoder(t *testing.T) {
 	p := requireSample(t, "DSC01617.ARW")
 	ctx := context.Background()
 
+	// One decimated decode per distinct configuration, kept for the cross-check below.
+	// Subtests run sequentially, so appending from inside one needs no synchronisation.
+	var thumbs []struct {
+		name string
+		pix  []float32
+	}
 	seen := map[raw.Opts]bool{}
 	for _, c := range equivOptions() {
 		if seen[Raw(c.o)] {
@@ -283,23 +305,65 @@ func TestRawMatchesTheLibraryDecoder(t *testing.T) {
 			if got.W != want.W || got.H != want.H {
 				t.Fatalf("size %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
 			}
-			if !bytes.Equal(f32bytes(got.Pix), f32bytes(want.Pix)) {
-				t.Fatalf("decoded pixels differ: opts.Raw no longer configures LibRaw the "+
-					"way arw2uhdr.Options.rawOpts does (demosaic %d vs the library's)",
-					Raw(c.o).Demosaic)
+			frac, maxAbs := pixDiff(got.Pix, want.Pix)
+			if frac > decodeNoiseFrac || maxAbs > decodeNoiseMax {
+				t.Fatalf("decoded pixels differ on %.3e of samples by up to %.3e (tolerating "+
+					"%.0e and %.0e): opts.Raw no longer configures LibRaw the way "+
+					"arw2uhdr.Options.rawOpts does (demosaic %d vs the library's)",
+					frac, maxAbs, decodeNoiseFrac, decodeNoiseMax, Raw(c.o).Demosaic)
 			}
+			thumbs = append(thumbs, struct {
+				name string
+				pix  []float32
+			}{c.name, decimate(want.Pix)})
 		})
+	}
+
+	// Every pair above resolved to a different raw.Opts, so their decodes have to disagree
+	// by much more than the tolerance -- otherwise the tolerance is wide enough to swallow a
+	// real drift and the checks in the loop prove nothing.
+	for i, a := range thumbs {
+		for _, b := range thumbs[i+1:] {
+			frac, maxAbs := pixDiff(a.pix, b.pix)
+			t.Logf("%s vs %s decode: %.3e of samples differ, max |delta| %.3e",
+				a.name, b.name, frac, maxAbs)
+			if frac < 1000*decodeNoiseFrac {
+				t.Errorf("%s and %s decode to within %.3e of samples (max |delta| %.3e), "+
+					"but tolerate %.0e: the tolerance no longer discriminates between "+
+					"LibRaw's own noise and a configuration difference",
+					a.name, b.name, frac, maxAbs, decodeNoiseFrac)
+			}
+		}
 	}
 }
 
-// f32bytes lets a 60-megapixel comparison go through one bytes.Equal instead of 60 million
-// interpreted iterations. NaN never appears in a LibRaw develop, so bitwise equality is
-// the right test here and a stricter one than ==.
-func f32bytes(p []float32) []byte {
-	b := make([]byte, 0, len(p)*4)
-	for _, v := range p {
-		u := math.Float32bits(v)
-		b = append(b, byte(u), byte(u>>8), byte(u>>16), byte(u>>24))
+// pixDiff reports the fraction of samples on which two decodes disagree, and the largest
+// absolute disagreement. NaN never appears in a LibRaw develop, so exact inequality is the
+// right test for "differ" here and a stricter one than a threshold.
+func pixDiff(a, b []float32) (frac, maxAbs float64) {
+	if len(a) != len(b) || len(a) == 0 {
+		return 1, math.Inf(1)
 	}
-	return b
+	n := 0
+	for i := range a {
+		if a[i] == b[i] {
+			continue
+		}
+		n++
+		if d := math.Abs(float64(a[i]) - float64(b[i])); d > maxAbs {
+			maxAbs = d
+		}
+	}
+	return float64(n) / float64(len(a)), maxAbs
+}
+
+// decimate keeps every 997th sample: a prime stride, so the survivors are not all the same
+// colour channel or the same column of every row, and 60,066 of them out of 59,885,568 cost
+// a few hundred KB to hold where the whole decode costs 240 MB.
+func decimate(p []float32) []float32 {
+	out := make([]float32, 0, len(p)/997+1)
+	for i := 0; i < len(p); i += 997 {
+		out = append(out, p[i])
+	}
+	return out
 }
