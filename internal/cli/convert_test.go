@@ -39,7 +39,7 @@ func TestSkipExistingValidatesFirst(t *testing.T) {
 		{"-skip-existing", "-gainmap-quality", "5000", arw},
 		{"-skip-existing", "-threshold", "9", arw},
 	} {
-		err := RunConvert(bad)
+		err := runConvert(bad)
 		var ee *ExitError
 		if !errors.As(err, &ee) {
 			t.Errorf("%v: got %v, want a usage ExitError (the output exists, but the flags are invalid)", bad, err)
@@ -51,7 +51,7 @@ func TestSkipExistingValidatesFirst(t *testing.T) {
 	}
 
 	// A valid invocation still skips.
-	if err := RunConvert([]string{"-skip-existing", arw}); err != nil {
+	if err := runConvert([]string{"-skip-existing", arw}); err != nil {
 		t.Errorf("valid -skip-existing should return nil, got %v", err)
 	}
 }
@@ -60,11 +60,11 @@ func TestSkipExistingValidatesFirst(t *testing.T) {
 // exits 0 -- and main.go tells users to run the subcommand form.
 func TestHelpExitsZero(t *testing.T) {
 	cmds := map[string]func([]string) error{
-		"convert":         RunConvert,
-		"batch":           RunBatch,
-		"verify":          RunVerify,
-		"inspect":         RunInspect,
-		"extract-gainmap": RunExtractGainMap,
+		"convert":         runConvert,
+		"batch":           runBatch,
+		"verify":          runVerify,
+		"inspect":         runInspect,
+		"extract-gainmap": runExtractGainMap,
 	}
 	silenceStderr(t)
 
@@ -89,7 +89,7 @@ func TestUnknownFlagIsStillUsageError(t *testing.T) {
 	silenceStderr(t)
 
 	var ee *ExitError
-	if err := RunConvert([]string{"-no-such-flag", "x.arw"}); !errors.As(err, &ee) || ee.Code != ExitUsage {
+	if err := runConvert([]string{"-no-such-flag", "x.arw"}); !errors.As(err, &ee) || ee.Code != ExitUsage {
 		t.Errorf("unknown flag: got %v, want a usage ExitError", err)
 	}
 }

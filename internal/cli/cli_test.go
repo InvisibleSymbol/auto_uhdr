@@ -91,10 +91,10 @@ func TestInferAndDeriveOutput(t *testing.T) {
 
 func TestConvertUsageErrors(t *testing.T) {
 	var ee *ExitError
-	if err := RunConvert(nil); !errors.As(err, &ee) || ee.Code != ExitUsage {
+	if err := runConvert(nil); !errors.As(err, &ee) || ee.Code != ExitUsage {
 		t.Errorf("no args should be a usage error, got %v", err)
 	}
-	if err := RunVerify(nil); !errors.As(err, &ee) || ee.Code != ExitUsage {
+	if err := runVerify(nil); !errors.As(err, &ee) || ee.Code != ExitUsage {
 		t.Errorf("verify without args should be a usage error, got %v", err)
 	}
 }

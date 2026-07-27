@@ -10,8 +10,8 @@ import (
 	"github.com/invis/arw2uhdr/internal/sonylens"
 )
 
-// RunInspect implements `arw2uhdr inspect`: dump the embedded Sony lens profile.
-func RunInspect(args []string) error {
+// runInspect implements `arw2uhdr inspect`: dump the embedded Sony lens profile.
+func runInspect(args []string) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "emit the parsed correction parameters as JSON")

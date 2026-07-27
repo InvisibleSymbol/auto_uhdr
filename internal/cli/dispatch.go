@@ -18,44 +18,44 @@ func Dispatch(args []string, version string) error {
 	}
 	switch cmd {
 	case "convert":
-		return RunConvert(args[1:])
+		return runConvert(args[1:])
 	case "batch":
-		return RunBatch(args[1:])
+		return runBatch(args[1:])
 	case "verify":
-		return RunVerify(args[1:])
+		return runVerify(args[1:])
 	case "inspect":
-		return RunInspect(args[1:])
+		return runInspect(args[1:])
 	case "extract-gainmap":
-		return RunExtractGainMap(args[1:])
+		return runExtractGainMap(args[1:])
 	case "version", "--version", "-version":
 		fmt.Println("arw2uhdr", version)
 		return nil
 	case "help", "-h", "--help":
-		Usage(os.Stderr, version)
+		usage(os.Stderr, version)
 		return nil
 	case "":
-		Usage(os.Stderr, version)
+		usage(os.Stderr, version)
 		return &ExitError{Code: ExitUsage}
 	}
 	// An unrecognised first word used to fall straight through to convert, so a typo was
 	// silently read as a filename: `arw2uhdr covnert photo.ARW` reported "cannot read covnert"
 	// and exit 3, because "covnert" became the ARW and the real ARW became the JPEG. Only take
 	// the convert path when the arguments actually look like one.
-	if LooksLikeConvertInvocation(args) {
-		return RunConvert(args)
+	if looksLikeConvertInvocation(args) {
+		return runConvert(args)
 	}
-	Usage(os.Stderr, version)
+	usage(os.Stderr, version)
 	return usageErr("unknown command: %s", cmd)
 }
 
-// LooksLikeConvertInvocation reports whether args reads as a bare convert invocation --
+// looksLikeConvertInvocation reports whether args reads as a bare convert invocation --
 // `arw2uhdr photo.arw`, `arw2uhdr -o out.jpg photo.arw` -- rather than a mistyped command.
 //
 // The test is on the first argument, since that is the word that would otherwise be the
 // command: a leading dash means it is one of convert's flags; a path separator or a file
 // extension means it is a filename (every command is a bare word, and none contains a dot);
 // failing those, an extension-less name still counts if such a file really exists.
-func LooksLikeConvertInvocation(args []string) bool {
+func looksLikeConvertInvocation(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
@@ -72,8 +72,8 @@ func LooksLikeConvertInvocation(args []string) bool {
 	return err == nil
 }
 
-// Usage writes the top-level help.
-func Usage(w io.Writer, version string) {
+// usage writes the top-level help.
+func usage(w io.Writer, version string) {
 	_, _ = fmt.Fprintf(w, `arw2uhdr %s — Sony ARW + JPEG → Ultra HDR (JPEG_R)
 
 usage:

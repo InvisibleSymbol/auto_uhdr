@@ -15,10 +15,10 @@ import (
 	"github.com/invis/arw2uhdr"
 )
 
-// RunBatch implements `arw2uhdr batch`: convert every paired ARW found under the
+// runBatch implements `arw2uhdr batch`: convert every paired ARW found under the
 // given directories/files, with a bounded worker pool. Failures are logged, not
 // fatal; a summary is printed and a non-zero code returned if any pair failed.
-func RunBatch(args []string) error {
+func runBatch(args []string) error {
 	fs := flag.NewFlagSet("batch", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var cf convertFlags

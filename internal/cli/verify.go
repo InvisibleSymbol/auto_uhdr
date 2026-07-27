@@ -9,8 +9,8 @@ import (
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
-// RunVerify implements `arw2uhdr verify`.
-func RunVerify(args []string) error {
+// runVerify implements `arw2uhdr verify`.
+func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON result")

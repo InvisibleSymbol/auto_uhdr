@@ -14,8 +14,8 @@ import (
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
-// RunConvert implements `arw2uhdr convert`.
-func RunConvert(args []string) error {
+// runConvert implements `arw2uhdr convert`.
+func runConvert(args []string) error {
 	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var cf convertFlags

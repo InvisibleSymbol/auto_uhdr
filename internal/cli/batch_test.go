@@ -202,7 +202,7 @@ func TestBatchOutputCollisionExitsInput(t *testing.T) {
 	root, dirA, dirB := twoDirsSameName(t, "DSC01617")
 	outDir := filepath.Join(root, "out")
 
-	err := RunBatch([]string{"-o", outDir, dirA, dirB})
+	err := runBatch([]string{"-o", outDir, dirA, dirB})
 	var ee *ExitError
 	if !errors.As(err, &ee) {
 		t.Fatalf("batch -o with colliding names: got %v, want an *ExitError", err)
