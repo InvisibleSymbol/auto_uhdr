@@ -233,6 +233,13 @@ func PrimariesFromColorants(r, g, b, white XYZ) Primaries {
 	}
 }
 
+// Chromaticity projects a tristimulus triple onto the CIE xy plane, discarding
+// its luminance. A triple summing to zero — a black, or a zeroed colorant tag —
+// has no chromaticity, and returns the zero Chromaticity rather than a NaN, so a
+// caller comparing it against a known space gets a definite mismatch instead of a
+// comparison that is false against everything including itself.
+func (v XYZ) Chromaticity() Chromaticity { return chromaOf(v) }
+
 // chromaOf projects a tristimulus triple onto the CIE xy plane.
 func chromaOf(v XYZ) Chromaticity {
 	sum := v.X + v.Y + v.Z
