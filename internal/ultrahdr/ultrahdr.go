@@ -3,6 +3,30 @@
 //
 // This is a pure-Go implementation of the Android Ultra HDR v1.1 / Adobe hdrgm (XMP) variant.
 // The package boundary matches a future libultrahdr cgo backend: Encode(baseJPEG, gm, meta, opts).
+//
+// # Two parser families read hdrgm XMP, and they do not agree
+//
+// The hdrgm schema lets a gain-map property be written two ways: as an attribute on
+// rdf:Description (hdrgm:GainMapMax="1.5") or as a child element wrapping an rdf:Seq
+// (<hdrgm:GainMapMax><rdf:Seq><rdf:li>1.5</rdf:li>...). Only the element form can carry three
+// per-channel values, so a per-channel (RGB) gain map has no choice but to use it. The two
+// major readers split on exactly that point:
+//
+//   - Skia — Chrome, and Android's ImageDecoder — reads both. src/codec/SkXmp.cpp:196-269,
+//     get_attr_float3_as_list, takes an rdf:Seq of three and falls back to a scalar attribute.
+//   - libultrahdr reads only the attribute form. Its XMPXmlHandler (lib/src/jpegrutils.cpp)
+//     accumulates attribute values as the parser walks the packet and never looks at element
+//     content, so an element-only packet fails with "could not find attribute hdrgm:GainMapMax".
+//
+// So an RGB gain map written as hdrgm XMP alone opens in Chrome and on Android and is rejected
+// by everything built on libultrahdr, with no indication in the file that anything is wrong.
+//
+// Two things follow, and this package does both. It writes an ISO 21496-1 gain-map metadata
+// segment alongside the XMP (see [Options.NoISO21496]): libultrahdr v1.4.0 and later read that
+// block in preference to the XMP, so carrying it makes a per-channel map readable by both
+// families at once. And it reports the situation rather than leaving it to be discovered —
+// [VerifyReport] returns a [Compatibility] saying which families accept a given file, with
+// the operator-facing text in [WarnElementOnlyXMP] and its neighbours.
 package ultrahdr
 
 import (
@@ -19,6 +43,17 @@ import (
 // Options controls encoding.
 type Options struct {
 	GainMapQuality int // JPEG quality for the gain map (default 90)
+
+	// NoISO21496 suppresses the ISO 21496-1 gain-map metadata APP2 segment, which is
+	// otherwise written alongside — never instead of — the hdrgm XMP. It is a negative
+	// flag so that the zero value writes the segment, matching [DefaultOptions].
+	//
+	// Leave it off unless a specific reader is choking on the segment. libultrahdr reads
+	// the ISO block in preference to the XMP one, and its XMP reader cannot see the
+	// element-form properties a per-channel gain map needs, so for an RGB map this segment
+	// is the difference between libultrahdr reading the file and rejecting it. See
+	// [Compatibility] and the notes in iso21496.go.
+	NoISO21496 bool
 }
 
 // DefaultOptions returns spec-reasonable defaults.
@@ -38,8 +73,18 @@ func Encode(baseJPEG []byte, gm *gainmap.GainMap, meta gainmap.Metadata, o Optio
 	if err != nil {
 		return nil, fmt.Errorf("gainmap jpeg: %w", err)
 	}
-	gmXMP := app1XMP(gainmapHdrgmXMP(meta))
-	gmFinal, _, err := insertSegments(gmRaw, [][]byte{gmXMP})
+	// The gain map carries the metadata twice: hdrgm XMP, which Skia/Chrome/Android read,
+	// and the ISO 21496-1 binary block, which libultrahdr prefers and which is the only one
+	// of the two that can express a per-channel map to it. See [Compatibility].
+	gmSegs := [][]byte{app1XMP(gainmapHdrgmXMP(meta))}
+	if !o.NoISO21496 {
+		iso, err := isoGainMapSegment(meta)
+		if err != nil {
+			return nil, err
+		}
+		gmSegs = append(gmSegs, iso)
+	}
+	gmFinal, _, err := insertSegments(gmRaw, gmSegs)
 	if err != nil {
 		return nil, fmt.Errorf("gainmap splice: %w", err)
 	}
@@ -48,12 +93,20 @@ func Encode(baseJPEG []byte, gm *gainmap.GainMap, meta gainmap.Metadata, o Optio
 	primXMP := app1XMP(primaryGContainerXMP(len(gmFinal)))
 	mpf, f := buildMPF()
 
-	// 3) splice both into the base JPEG; remember where the MPF landed.
-	primary, insAbs, err := insertSegments(baseJPEG, [][]byte{primXMP, mpf})
+	// 3) splice into the base JPEG in libultrahdr's order — XMP, ISO, MPF — and remember
+	//    where the MPF landed so its offsets can be patched.
+	primSegs := [][]byte{primXMP}
+	if !o.NoISO21496 {
+		primSegs = append(primSegs, isoPrimarySegment())
+	}
+	mpfIdx := len(primSegs)
+	primSegs = append(primSegs, mpf)
+
+	primary, insAbs, err := insertSegments(baseJPEG, primSegs)
 	if err != nil {
 		return nil, fmt.Errorf("base splice: %w", err)
 	}
-	mpfAbs := insAbs[1]
+	mpfAbs := insAbs[mpfIdx]
 
 	// 4) patch the MPF offsets/sizes now that lengths are known.
 	primaryLen := len(primary)
@@ -94,8 +147,9 @@ func encodeGainMapJPEG(gm *gainmap.GainMap, quality int) ([]byte, error) {
 }
 
 // insertSegments returns a copy of base with the given marker segments inserted after the leading
-// APPn block (before the first non-APPn marker), dropping any existing XMP (APP1) or MPF (APP2)
-// segments. It also returns the absolute start offset of each inserted segment.
+// APPn block (before the first non-APPn marker), dropping any existing XMP (APP1), MPF (APP2) or
+// ISO 21496-1 (APP2) segments — all three describe a previous encode. Anything else is kept.
+// It also returns the absolute start offset of each inserted segment.
 func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 	if len(base) < 2 || base[0] != 0xFF || base[1] != 0xD8 {
 		return nil, nil, errors.New("not a JPEG")
@@ -156,7 +210,9 @@ func insertSegments(base []byte, segs [][]byte) ([]byte, []int, error) {
 			return nil, nil, fmt.Errorf("invalid segment length %d at %d", segLength, i)
 		}
 		seg := base[i:end]
-		drop := isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker))
+		// A stale XMP, MPF or ISO block describes the previous encode and would contradict
+		// the one being written.
+		drop := isAPPn && (isXMPSeg(seg, marker) || isMPFSeg(seg, marker) || isISOSeg(seg, marker))
 		if !drop {
 			out = append(out, seg...)
 		}
