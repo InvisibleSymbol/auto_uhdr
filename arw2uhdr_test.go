@@ -709,3 +709,127 @@ func TestHighlightStrengthCountsStopsAtThePlateau(t *testing.T) {
 		}
 	}
 }
+
+// TestOptionsValidateRejectsWhatThePipelineWouldHaveAbsorbed is review finding A4. Every case
+// below used to convert successfully and report success: hdrbuild floors a negative Strength
+// at 0, Clamp01 pulls Chroma back into range, gainmap raises a sub-1 ScaleFactor to 1, and
+// each resolver's default: branch turned an out-of-range enum into some arbitrary valid mode.
+// A NaN is worse than clamped — it compares false against every bound and propagates to
+// hdrgm:GainMapMax.
+func TestOptionsValidateRejectsWhatThePipelineWouldHaveAbsorbed(t *testing.T) {
+	valid := arw2uhdr.DefaultOptions()
+	with := func(f func(*arw2uhdr.Options)) arw2uhdr.Options {
+		o := arw2uhdr.DefaultOptions()
+		f(&o)
+		return o
+	}
+	inf := math.Inf(1)
+
+	for _, tc := range []struct {
+		name string
+		o    arw2uhdr.Options
+		want string // a substring the joined message must name; "" means the Options is valid
+	}{
+		{"defaults", valid, ""},
+		{"zero value", arw2uhdr.Options{}, "MaxBoost"},
+		{"strength negative", with(func(o *arw2uhdr.Options) { o.Strength = -5 }), "Strength = -5"},
+		{"strength at the float32 ceiling", with(func(o *arw2uhdr.Options) { o.Strength = 128 }), "Strength = 128"},
+		{"strength just under it", with(func(o *arw2uhdr.Options) { o.Strength = 127.999 }), ""},
+		{"strength NaN", with(func(o *arw2uhdr.Options) { o.Strength = math.NaN() }), "Strength is NaN"},
+		{"strength Inf", with(func(o *arw2uhdr.Options) { o.Strength = inf }), "Strength is +Inf"},
+		{"threshold above the luma domain", with(func(o *arw2uhdr.Options) { o.Threshold = 9 }), "Threshold = 9"},
+		{"threshold at 1 disables the boost, legally", with(func(o *arw2uhdr.Options) { o.Threshold = 1 }), ""},
+		{"threshold NaN", with(func(o *arw2uhdr.Options) { o.Threshold = math.NaN() }), "Threshold is NaN"},
+		{"ramp width negative", with(func(o *arw2uhdr.Options) { o.RampWidth = -0.1 }), "RampWidth = -0.1"},
+		{"max boost negative", with(func(o *arw2uhdr.Options) { o.MaxBoost = -1 }), "MaxBoost = -1"},
+		{"max boost zero", with(func(o *arw2uhdr.Options) { o.MaxBoost = 0 }), "MaxBoost = 0"},
+		{"chroma above 1", with(func(o *arw2uhdr.Options) { o.Chroma = 1.5 }), "Chroma = 1.5"},
+		{"boost curve negative", with(func(o *arw2uhdr.Options) { o.BoostCurve = -1 }), "BoostCurve = -1"},
+		{"raw lift negative", with(func(o *arw2uhdr.Options) { o.RawLift = -1 }), "RawLift = -1"},
+		{"gain-map scale zero", with(func(o *arw2uhdr.Options) { o.GainMapScale = 0 }), "GainMapScale = 0"},
+		{"gain-map scale past a 1x1 map", with(func(o *arw2uhdr.Options) { o.GainMapScale = 1 << 17 }), "GainMapScale = 131072"},
+		{"gain-map quality 0 selects the default", with(func(o *arw2uhdr.Options) { o.GainMapQuality = 0 }), ""},
+		{"gain-map quality above 100", with(func(o *arw2uhdr.Options) { o.GainMapQuality = 101 }), "GainMapQuality = 101"},
+		{"mode 99", with(func(o *arw2uhdr.Options) { o.Mode = arw2uhdr.HDRMode(99) }), "Mode = 99"},
+		{"mode -1", with(func(o *arw2uhdr.Options) { o.Mode = arw2uhdr.HDRMode(-1) }), "Mode = -1"},
+		{"lens 7", with(func(o *arw2uhdr.Options) { o.Lens = arw2uhdr.LensMode(7) }), "Lens = 7"},
+		{"gain-map mode 3", with(func(o *arw2uhdr.Options) { o.GainMap = arw2uhdr.GainMapMode(3) }), "GainMap = 3"},
+		{"demosaic -1", with(func(o *arw2uhdr.Options) { o.Demosaic = arw2uhdr.Demosaic(-1) }), "Demosaic = -1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.o.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil, want an error naming %q", tc.want)
+			}
+			if !errors.Is(err, arw2uhdr.ErrInvalidOptions) {
+				t.Errorf("Validate() = %v, does not wrap ErrInvalidOptions", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Validate() = %v, want a message naming %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestOptionsValidateReportsEveryProblemAtOnce: a joined error, not the first complaint, so a
+// caller fixing a configuration is not made to rediscover it one run at a time.
+func TestOptionsValidateReportsEveryProblemAtOnce(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	o.Strength, o.Threshold, o.MaxBoost = -5, math.NaN(), -1
+	o.Mode, o.GainMapScale = arw2uhdr.HDRMode(99), 0
+	err := o.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil")
+	}
+	for _, want := range []string{"Strength", "Threshold", "MaxBoost", "Mode", "GainMapScale"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("joined error omits %s:\n%v", want, err)
+		}
+	}
+	if n := strings.Count(err.Error(), "\n") + 1; n != 5 {
+		t.Errorf("joined error has %d lines, want one per problem (5):\n%v", n, err)
+	}
+}
+
+// TestConvertRejectsInvalidOptionsWithoutTouchingTheInput closes A4's actual hole: New cannot
+// return an error, so the check has to survive until Convert and fire before any work. The
+// input paths here do not exist, so reaching the decoder would produce a StageDecode error
+// instead — which is the failure mode this asserts against.
+func TestConvertRejectsInvalidOptionsWithoutTouchingTheInput(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.jpg")
+	for _, tc := range []struct {
+		name string
+		o    arw2uhdr.Options
+	}{
+		{"zero value", arw2uhdr.Options{}},
+		{"NaN threshold", func() arw2uhdr.Options {
+			o := arw2uhdr.DefaultOptions()
+			o.Threshold = math.NaN()
+			return o
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := arw2uhdr.Input{ARW: "does-not-exist.arw", JPEG: "does-not-exist.jpg", Output: out}
+			_, err := arw2uhdr.New(tc.o).Convert(context.Background(), in)
+			if err == nil {
+				t.Fatal("Convert() = nil error on invalid Options")
+			}
+			if !errors.Is(err, arw2uhdr.ErrInvalidOptions) {
+				t.Fatalf("Convert() = %v, want ErrInvalidOptions", err)
+			}
+			var se *arw2uhdr.StageError
+			if errors.As(err, &se) {
+				t.Errorf("Convert() reached stage %q before validating", se.Stage)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("Convert() wrote %s despite invalid Options", out)
+			}
+		})
+	}
+}

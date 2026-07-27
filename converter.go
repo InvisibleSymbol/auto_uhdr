@@ -59,9 +59,24 @@ type Converter struct {
 
 	Register bool // residual registration of the RAW to the JPEG grid
 	Log      *slog.Logger
+
+	// optsErr is what [Options.Validate] said about the Options [New] was given, held until
+	// [Converter.Convert] can return it. A Converter assembled literally has no Options and
+	// so no error to hold.
+	optsErr error
 }
 
 // New builds a Converter with the default stages configured from o.
+//
+// o is validated. New cannot return the error — its result is passed directly into other
+// calls at existing call sites, and widening it to two values would break every one of them
+// for a condition none of them can currently produce — so it holds the error and
+// [Converter.Convert] returns it before reading any input. Nothing is silently accepted: an
+// invalid Options converts nothing. New(Options{}) is invalid, because the zero value sets
+// MaxBoost and GainMapScale to 0.
+//
+// A caller that wants the diagnosis before building anything calls [Options.Validate]
+// itself; that is the eager form, and there is no second constructor for it.
 func New(o Options) *Converter {
 	return &Converter{
 		Decoder:   NewLibRawDecoder(o),
@@ -70,6 +85,7 @@ func New(o Options) *Converter {
 		Encoder:   NewGoEncoder(o),
 		Register:  o.Register,
 		Log:       o.logger(),
+		optsErr:   o.Validate(),
 	}
 }
 
@@ -80,7 +96,13 @@ func Convert(ctx context.Context, in Input, o Options) (*Result, error) {
 
 // Convert runs the pipeline for one input pair and writes in.Output. ctx is
 // honoured at every stage boundary.
+//
+// If the [Options] given to [New] did not validate, Convert returns that error — an
+// [errors.Join] of every problem, each wrapping [ErrInvalidOptions] — and does no work.
 func (c *Converter) Convert(ctx context.Context, in Input) (*Result, error) {
+	if c.optsErr != nil {
+		return nil, c.optsErr
+	}
 	t0 := time.Now()
 	log := c.Log
 	if log == nil {
