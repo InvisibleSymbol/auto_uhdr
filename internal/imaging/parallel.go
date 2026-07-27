@@ -38,8 +38,11 @@ func (p WorkerPanic) Unwrap() error {
 // If fn panics in a worker, ParallelBands re-panics with a [WorkerPanic] on the
 // caller's goroutine once every band has finished, so the caller's recover()
 // works. Without that the panic would kill the process outright.
+//
+// A non-positive n is a no-op — an empty image has no rows to split — as is a nil
+// fn, which is what a zero-value stage struct hands over.
 func ParallelBands(n int, fn func(lo, hi int)) {
-	if n <= 0 {
+	if n <= 0 || fn == nil {
 		return
 	}
 	workers := min(runtime.GOMAXPROCS(0), n)
@@ -79,5 +82,6 @@ func ParallelBands(n int, fn func(lo, hi int)) {
 }
 
 // ParallelRows runs fn over horizontal bands of an h-row image. It is a named
-// alias for [ParallelBands] that reads naturally at per-row loops.
+// alias for [ParallelBands] that reads naturally at per-row loops; use ParallelBands
+// directly when the bands are columns or flat pixel ranges.
 func ParallelRows(h int, fn func(y0, y1 int)) { ParallelBands(h, fn) }
