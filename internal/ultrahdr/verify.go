@@ -1,39 +1,19 @@
 package ultrahdr
 
-import (
-	"bytes"
-	"errors"
-	"fmt"
-)
+import "errors"
+
+// errNotJPEG is the first thing every entry point here checks for.
+var errNotJPEG = errors.New("not a JPEG")
 
 // Verify checks the structural validity of an Ultra HDR file: a valid primary JPEG carrying a
 // GContainer XMP and an MPF index whose second image points at an appended gain-map JPEG with
 // hdrgm metadata. Returns nil if the file looks like a well-formed Ultra HDR.
+//
+// Structural validity is not the same as being readable everywhere: a file can satisfy every
+// check here and still be rejected by libultrahdr, because the hdrgm schema permits two
+// spellings of the same property and libultrahdr reads only one of them. Use [VerifyReport]
+// to find out which parsers will actually open the file.
 func Verify(data []byte) error {
-	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-		return errors.New("not a JPEG")
-	}
-	// GContainer XMP with GainMap item on the primary
-	if !bytes.Contains(data, []byte("http://ns.google.com/photos/1.0/container/")) {
-		return errors.New("missing GContainer XMP")
-	}
-	if !bytes.Contains(data, []byte(`Item:Semantic="GainMap"`)) {
-		return errors.New("missing GainMap container item")
-	}
-	// MPF index → appended gain-map JPEG bounds
-	gmAbs, size1, err := locateGainMap(data)
-	if err != nil {
-		return err
-	}
-	if gmAbs+size1 != len(data) {
-		return fmt.Errorf("MPF image-2 size mismatch: %d+%d != %d", gmAbs, size1, len(data))
-	}
-	// gain map must carry hdrgm metadata
-	gm := data[gmAbs:]
-	for _, want := range []string{"hdrgm:Version", "GainMapMax", "HDRCapacityMax"} {
-		if !bytes.Contains(gm, []byte(want)) {
-			return fmt.Errorf("gain map missing %s metadata", want)
-		}
-	}
-	return nil
+	_, err := VerifyReport(data)
+	return err
 }

@@ -33,6 +33,18 @@
 // its field documentation for what that costs a producer that caps the absolute value
 // instead. [ComputeWithStats] returns a [Stats] saying how many samples the cap actually
 // truncated, so that cost is measurable instead of silent.
+//
+// # Declared capacity is not the content maximum
+//
+// A renderer with display headroom D applies the map at weight
+//
+//	w = clamp((log2(D) - CapacityMin) / (CapacityMax - CapacityMin), 0, 1)
+//
+// so CapacityMax is a *denominator*, not a description of the content. Deriving it from
+// the same gains an upstream strength multiplier scaled makes that multiplier divide out
+// exactly, leaving the dial inert on every display below saturation. [Options.AppliedStrength]
+// tells [Compute] what that multiplier was so the declared capacity can be normalised back
+// to its strength-1.0 value; [Metadata.MaxLog2] still reports the true content maximum.
 package gainmap
 
 import (
@@ -89,6 +101,30 @@ type Options struct {
 	// discontinuities at edges produce halo/ringing artifacts when boosted. Default ~0.0025.
 	SmoothFrac float64
 
+	// AppliedStrength is the boost multiplier already applied upstream by the HDR renderer
+	// (arw2uhdr's --strength). The declared HDR capacity [Metadata.CapacityMax] is divided
+	// by it, so the capacity a file declares is the one it would declare at strength 1.0.
+	// 0 or 1 means no normalisation; a non-finite or negative value is treated as 1.
+	//
+	// Without this, --strength cancels itself exactly. A conforming renderer weights the
+	// map by w = clamp((log2(D) - CapacityMin) / (CapacityMax - CapacityMin), 0, 1) for
+	// display headroom D. Upstream strength s scales every stored gain (g = s*g0), and
+	// CapacityMax was derived from those same scaled gains, so below saturation
+	//
+	//	rendered = w*g = (log2(D) / (s*maxObs)) * s*g0 = log2(D) * g0 / maxObs
+	//
+	// — s divides out and the dial does nothing. Dividing the declared capacity by s
+	// restores the strength-1.0 denominator, giving
+	//
+	//	rendered = min(log2(D)/maxObs, 1) * s * g0
+	//
+	// which is proportional to s at every headroom. At s == 1 the output is unchanged.
+	//
+	// Only the declared capacity is normalised: [Metadata.MaxLog2] (hdrgm:GainMapMax, the
+	// content maximum) keeps reporting the true maximum of the stored map, which is what
+	// the spec asks of it and what a decoder needs to invert the encoding.
+	AppliedStrength float64
+
 	// NeutralizeHighlights (MultiChannel only) blends each channel's gain toward the
 	// luminance gain inside clipped highlights, over the linear-luma gate
 	// [NeutralizeLo, NeutralizeHi]. In a blown-out region the JPEG carries no reliable
@@ -106,6 +142,7 @@ type Options struct {
 func DefaultOptions() Options {
 	return Options{MultiChannel: false, MaxBoostStops: 3.0, Gamma: 1.0,
 		OffsetSDR: 1.0 / 64.0, OffsetHDR: 1.0 / 64.0, ScaleFactor: 1, SmoothFrac: 0,
+		AppliedStrength:      1.0,
 		NeutralizeHighlights: true, NeutralizeLo: 0.90, NeutralizeHi: 0.97}
 }
 
@@ -152,6 +189,11 @@ func (o *Options) normalize() {
 	if !isFinite(o.SmoothFrac) {
 		o.SmoothFrac = 0
 	}
+	// 0 ("unset") and any out-of-domain value mean "no normalisation", which is division
+	// by 1 — so the encode path below never has to special-case it.
+	if !isFinite(o.AppliedStrength) || o.AppliedStrength <= 0 {
+		o.AppliedStrength = 1
+	}
 	if !isFinite(o.NeutralizeLo) || !isFinite(o.NeutralizeHi) {
 		o.NeutralizeLo, o.NeutralizeHi = d.NeutralizeLo, d.NeutralizeHi
 	}
@@ -166,8 +208,13 @@ type Metadata struct {
 	OffsetSDR    [3]float64
 	OffsetHDR    [3]float64
 	CapacityMin  float64 // log2(min display boost)
-	CapacityMax  float64 // log2(max display boost) = max of MaxLog2
-	BaseIsHDR    bool
+	// CapacityMax is log2(max display boost): the headroom at which a renderer should
+	// apply the map at full weight. [Compute] sets it to max(MaxLog2) / AppliedStrength,
+	// i.e. the content maximum this scene would have reached at strength 1.0, so that
+	// upstream strength scales rendered output instead of cancelling against the weight
+	// (see [Options.AppliedStrength]). With AppliedStrength 1 it equals max(MaxLog2).
+	CapacityMax float64
+	BaseIsHDR   bool
 }
 
 // sanitized returns a copy of m with every field forced finite and in-domain. Metadata
@@ -352,8 +399,12 @@ func ComputeWithStats(sdr, hdr *imaging.Image, o Options) (*GainMap, Metadata, S
 		meta.OffsetSDR[c] = o.OffsetSDR
 		meta.OffsetHDR[c] = o.OffsetHDR
 	}
+	// The declared display capacity is deliberately NOT the content maximum: it is the
+	// content maximum this scene would have produced at strength 1.0. See
+	// [Options.AppliedStrength] for why tying it to the scaled maximum makes --strength
+	// cancel itself. normalize() has already forced AppliedStrength > 0.
 	meta.CapacityMin = 0
-	meta.CapacityMax = max(meta.MaxLog2[0], meta.MaxLog2[1], meta.MaxLog2[2])
+	meta.CapacityMax = max(meta.MaxLog2[0], meta.MaxLog2[1], meta.MaxLog2[2]) / o.AppliedStrength
 
 	// Pass 2: encode (with optional integer box downsample). Output rows are disjoint.
 	sf := o.ScaleFactor
