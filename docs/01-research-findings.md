@@ -4,6 +4,11 @@
 architecture, CLI design, and implementation. Every non-obvious claim is sourced. Confidence is
 flagged where the underlying facts are reverse-engineered rather than officially documented.*
 
+*Four of the conclusions below were reversed by the shipped design (review finding P8). Nothing in
+this document has been rewritten or deleted — it is the Phase 1 record and stays as written. Each
+reversed conclusion is followed in place by an indented **Superseded** note giving what replaced it,
+why, and where the evidence is. Read the original first; the note says how it turned out.*
+
 Project constraints (decided with the user):
 
 - **Language / packaging:** Go, single self-contained binary, using **cgo bindings** to native
@@ -28,6 +33,11 @@ highlights above SDR white; (4) hand the JPEG (as the SDR base) and the linear H
 **libultrahdr**, which computes the gain map and muxes the final Ultra HDR file. The encoder is the
 easy part. The engineering effort is in steps 2–3: conforming the RAW development to a fixed camera
 JPEG.
+
+> **Superseded (review finding P8).** Step 4 is not libultrahdr. The gain map is computed and the
+> container written in pure Go — `internal/gainmap` and `internal/ultrahdr` — and no native encoder
+> is linked at all. Why, and what that cost, is in the note under §1.4. The rest of the paragraph
+> held: steps 2–3 were where the engineering went.
 
 ---
 
@@ -102,6 +112,23 @@ libultrahdr exposes five encode "scenarios." **Ours is API-3: raw HDR buffer + *
 JPEG → library computes + compresses the gain map and muxes the container.** That is exactly
 "camera JPEG as SDR base + RAW-derived HDR."
 
+> **Superseded (review finding P8).** No libultrahdr API is used, because libultrahdr is not
+> linked. The gain map is computed in `internal/gainmap` and the JPEG_R container — MPF index,
+> GContainer XMP, `hdrgm` metadata, appended gain-map JPEG — is written in `internal/ultrahdr`,
+> all in Go.
+>
+> The reason was environmental, not technical, and is worth stating plainly because it has since
+> hardened into architecture: the build sandbox's egress allowlist blocked `github.com`, so the
+> library could not be fetched and was never evaluated on merit. `docs/04-encoder-decision.md`
+> records the decision as it was actually made.
+>
+> The account of API-3 above is accurate as far as it goes — a compressed SDR JPEG plus a raw HDR
+> buffer is the same shape the Go encoder implements — but what was reversed is the choice of
+> encoder, not the choice among libultrahdr's five scenarios. The C flow below, the type and setter
+> list after it, and the build and link notes in §1.5 all describe a path that was not taken.
+> §1.3's conclusion survives it: both metadata dialects are written, but as a runtime default in
+> our own writer rather than a compile-time flag on someone else's.
+
 Minimal C flow (flat C-linkage header `ultrahdr_api.h`, cgo-friendly):
 
 ```c
@@ -130,6 +157,14 @@ Relevant types/enums:
 - Defaults: base/gain-map **quality 95/95**; gain-map **scale factor 1** (full-res — we should set 4
   to follow the spec and shrink the file).
 
+> **Superseded (review finding P8).** The scale factor stayed at 1. `DefaultOptions` sets
+> `GainMapScale: 1` and `--gainmap-scale` exposes it, so the shipped default is a full-resolution
+> gain map, not the spec's quarter-dimension recommendation. The evidence arrived after the fact
+> (review finding P4): structure retained at full resolution versus ¼ ranges from **+69%**
+> (DSC02028) down to **+13%** (DSC01617), with p99 differences up to 0.322 stops. The deviation is
+> therefore defensible on measurement rather than accidental — at a file-size cost, which is what
+> `--gainmap-scale 4` buys back.
+
 ### 1.5 Build / link
 
 - Deps: **libjpeg-turbo**. Build with CMake+Ninja; installs `libuhdr.so`/`.a`, `ultrahdr_api.h`,
@@ -146,6 +181,19 @@ Relevant types/enums:
 - Start with a **single-channel** (luminance) gain map (smaller, the common default); 3-channel
   preserves per-channel colour boosts but amplifies any SDR/HDR mismatch and noise.
 - Pin a libultrahdr version; confirm the rgbaf16+linear path on that version.
+
+> **Superseded (review finding P8), third bullet.** The default is the 3-channel map:
+> `DefaultOptions` sets `GainMap: GainMapRGB`, and `--gainmap single` selects the luminance form.
+> The reasoning above is still the right trade — per-channel does amplify mismatch and noise — but
+> it was decided the other way, so that the `--chroma` dial has something to act on.
+>
+> What this section could not have anticipated is that the choice is also an interoperability
+> choice. A 3-channel map can only be expressed as `rdf:Seq` element-form XMP; libultrahdr's
+> `XMPXmlHandler` reads `rdf:Description` **attributes** only, while Skia (Chrome, Android) tries
+> the element form first. So an RGB map is correct XMP that libultrahdr refuses outright (review
+> finding S1). What makes the default interoperable is not the XMP: it is the ISO 21496-1 segment
+> the encoder now writes by default, which libultrahdr v1.4.0+ reads in preference to XMP.
+> `--gainmap single` remains the attribute-form fallback.
 
 ---
 
@@ -312,6 +360,22 @@ Because the SDR is a fixed camera JPEG we cannot re-render, we conform the RAW t
 Ideal: the SDR JPEG and HDR are *the same edit rendered twice*, differing only in headroom. (This is
 how Adobe Camera Raw, `dt_ultrahdr`, and Google's pipeline are structured.)
 
+> **Superseded in part (review finding P8).** "We cannot re-render" is no longer strictly true.
+> `--base-fix` (`internal/basefix`) reconstructs the clipped highlights of the camera JPEG from the
+> RAW and re-encodes the base, so the SDR image is no longer only a passthrough.
+>
+> It is a repair, not the re-render this section rules out: only the region the camera clipped is
+> reconstructed, and the JPEG's own rendering everywhere else is left alone. It is **off by
+> default**, because it trades the camera's bytes for structure — the base is re-encoded by Go's
+> `image/jpeg` at quality 95, roughly halving it (11205128 → 5193645 bytes on DSC01063), it moves
+> 0.81%–6.21% of never-clipped pixels as well, and it costs about 40% more wall clock (DSC01063
+> 21.3 s → 29.9 s). The `BaseFix` field docs in `options.go` carry the full measured cost.
+>
+> What forced it is review finding P5: with the base untouched, a region the camera clipped stays
+> flat white forever — 8.66% of the frame on DSC01062 — because a gain map can add luminance to a
+> clipped area but cannot put structure back into it. The "same edit rendered twice" ideal is still
+> the ideal, and is still not what this pipeline does.
+
 ### 4.3 Highlight recovery
 
 Work in **extended-range linear where 1.0 = SDR diffuse white** (the JPEG's clip point). The JPEG
@@ -342,6 +406,18 @@ quality upside, and libultrahdr is what every consumer decoder is validated agai
 "compute it ourselves" for a genuine need (bespoke roll-off, custom offsets, or a future pure-Go
 build with no native dep).
 
+> **Superseded (review finding P8).** We compute it ourselves. The trigger was none of the reserved
+> reasons: the library could not be fetched (see the note under §1.4 and
+> `docs/04-encoder-decision.md`), and the pure-Go build listed here as a hypothetical future is
+> what shipped.
+>
+> The risk this section names was real and partly materialised. Every one of the sub-problems it
+> lists as "already implemented and kept in sync" had to be written and then corrected here:
+> primaries and linearization were hardcoded to sRGB regardless of the source's ICC (review finding
+> S4), no ISO 21496-1 metadata was written at all (S2), and the metadata that was written could not
+> be read by libultrahdr (S1). All three are fixed, but they were found by review rather than by
+> the library never having had the bug.
+
 ### 4.6 Prior art worth reading
 
 `Mikayex/dt_ultrahdr` (single edit → SDR + Rec.2020-linear EXR → rgbaf16 → `ultrahdr_app`) is the
@@ -369,6 +445,22 @@ same scene/edit, colorimetrically matched, differing only in dynamic range.**
 5. **Alignment must be verified empirically** (gray card / difference image between developed RAW and
    JPEG) — the reverse-engineered warp scaling and the "what's baked into the raw" facts are
    body-dependent and need a real ARW+JPEG pair to confirm.
+
+> **Superseded (review finding P8), items 1 and 3.** There is one native dependency, not three:
+> LibRaw via `#cgo pkg-config: libraw_r`. libultrahdr is not linked and neither is libjpeg-turbo —
+> JPEG encode and decode are Go's `image/jpeg`. LibRaw itself now sits behind `//go:build cgo` with
+> a pure-Go stub, so the tree builds, vets, tests and cross-compiles under `CGO_ENABLED=0` — that is
+> what `make nocgo` runs.
+>
+> Item 3's last two stages are correspondingly different: the pipeline ends
+> `compute the gain map (internal/gainmap)` → `write the JPEG_R container with XMP and ISO 21496-1
+> metadata (internal/ultrahdr)`. Items 2, 4 and 5 held — the pure-Go SubIFD reader was the right
+> call, and the warp and the colour-conform were indeed where the work was.
+>
+> Item 2's exiftool/exiv2 fallback was never needed: `internal/sonylens` reads the plaintext Exif
+> SubIFD copy directly (tags 0x7037/0x7035/0x7032), and the enciphered maker-note copy is left
+> alone. §6's last open question — pin a libultrahdr version — is moot for the same reason as the
+> rest: see the note under §1.4.
 
 ## 6. Open questions to resolve before/while coding
 

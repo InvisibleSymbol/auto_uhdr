@@ -14,20 +14,28 @@ Ultra HDR JPEG — see [`tools/showcase`](tools/showcase).*
 
 ## How it works
 
-The conversion runs as four stages:
+The conversion runs as six stages:
 
 1. **RAW decode** — LibRaw (cgo) to scene-linear, decoded sensor-native so it stays aligned with
    the stored JPEG's orientation.
-2. **Lens correction** — applies Sony's embedded distortion/CA profile (parsed from the ARW in pure
-   Go) and registers the RAW onto the JPEG grid so the two align pixel-for-pixel.
-3. **HDR rendition** — the default `raw` mode takes the boost from how much brighter the RAW is than
+2. **Lens correction** — applies Sony's embedded distortion/CA profile, parsed from the ARW in pure
+   Go.
+3. **Registration** — fits the residual scale and translation between the corrected RAW and the
+   camera JPEG's own grid and resamples onto it, so the two align pixel-for-pixel. It is the most
+   expensive step in a conversion; `--no-register` skips it.
+4. **Base repair** — off by default: the camera JPEG is passed through byte-for-byte, which is this
+   tool's premise. `--base-fix` instead rebuilds its clipped highlights from the RAW, at the cost
+   the flag table names.
+5. **HDR rendition** — the default `raw` mode takes the boost from how much brighter the RAW is than
    the JPEG, gated by JPEG luma so highlights lift while shadows stay put. `highlight` (synthetic
    boost) and `develop` modes are also available.
-4. **Gain map + container** — builds a single- or per-channel gain map with the Adobe/Google `hdrgm`
-   math and assembles the JPEG_R container, all in pure Go.
+6. **Gain map + container** — builds a single- or per-channel gain map with the Adobe/Google `hdrgm`
+   math, writes an ISO 21496-1 metadata segment beside the XMP, and assembles the JPEG_R container,
+   all in pure Go.
 
 Each stage is a Go interface with a default implementation, so any can be swapped — see
-[Extending](#extending-the-pipeline).
+[Extending](#extending-the-pipeline). Registration and base repair are optional: a nil stage means
+that step does not happen, and it is the only switch for it.
 
 ## Build
 
@@ -38,8 +46,15 @@ make            # builds bin/arw2uhdr
 make tools      # builds the dev/debug tools under tools/
 make test       # unit tests (two ARW-parser tests need sample files — see below)
 make lint       # golangci-lint run ./... (config in .golangci.yml; needs golangci-lint v2)
-make check      # gofmt + vet + lint + test
+make nocgo      # CGO_ENABLED=0 build, vet and test, plus cross-compiles to windows/arm64 and darwin/arm64
+make check      # gofmt + vet + lint + nocgo + test
 ```
+
+Only `internal/raw` needs LibRaw; it sits behind `//go:build cgo` with a stub that reports
+`raw.ErrNoCGO`, so the rest of the tree stays usable from a pure-Go program. `make nocgo` is what
+proves that: the cross-compiles are what actually fail when a cgo dependency creeps back in, and its
+test run is the only thing that ever compiles the stub's own `//go:build !cgo` tests, which the
+ordinary `go test ./...` skips.
 
 Everything runs without sample files except two `internal/sonylens` tests,
 `TestReadARW_DSC01617` and `TestReadARW_Orientation`, which check the ARW metadata parser against
@@ -51,10 +66,10 @@ relative to the repo root — holding `DSC01617.ARW`, `DSC01063.ARW`, `DSC01885.
 ## Usage
 
 ```
-arw2uhdr convert [flags] <input.arw> [input.jpg]   convert a pair (default command)
-arw2uhdr batch   [flags] <dir|file>...             convert every paired ARW under paths
-arw2uhdr verify  <file.jpg>                         check a file's Ultra HDR structure
-arw2uhdr inspect <file.arw>                         print the embedded Sony lens profile
+arw2uhdr convert [flags] <input.arw> [input.jpg]      convert a pair (default command)
+arw2uhdr batch   [flags] <dir|file>...                convert every paired ARW under paths
+arw2uhdr verify  <file.jpg>                           check Ultra HDR structure and reader compatibility
+arw2uhdr inspect <file.arw|file.jpg>                  lens profile of an ARW, gain-map report of a JPEG
 arw2uhdr extract-gainmap [-o out] [-lift] <file.jpg>  write out the embedded gain map
 arw2uhdr version
 ```
@@ -81,8 +96,8 @@ Key `convert` / `batch` flags:
 | flag | default | meaning |
 |---|---|---|
 | `--hdr-mode` | raw | `raw` (RAW-driven, JPEG-gated), `highlight` (synthetic boost), or `develop` |
-| `--strength` | 1.0 | raw mode: a dimensionless multiplier on the *measured* RAW/JPEG ratio — 1.0 is exactly what the RAW says, 2.0 doubles it in the log domain, so its effect depends on the scene. Highlight mode: stops of display boost at the plateau. `0` means no boost in either mode, and negatives are floored at 0 |
-| `--threshold` | 0.5 | JPEG-luma where the boost ramp begins (lower reaches more of the image). At or above `1.0` nothing is boosted, including pure white |
+| `--strength` | 1.0 | one dimensionless multiplier, the same unit in every mode: `hdr = sdr · 2^(strength · stops)`, where `stops` is what the mode derived for that pixel — the measured RAW/JPEG ratio in `raw`, the gated display boost in `highlight`, the developed RAW's own headroom in `develop`. 1.0 is exactly what the mode says, 2.0 doubles the log-domain distance from the SDR, `0` is no boost in *every* mode, and negatives are rejected rather than floored. The declared gain-map capacity is normalised by it, so the dial scales what a display renders instead of dividing out against a conforming renderer's own weight |
+| `--threshold` | 0.5 | JPEG-luma where the boost ramp begins (lower reaches more of the image). At `1.0` nothing is boosted, including pure white; higher values are rejected |
 | `--ramp-width` | 0.35 | luma span over which the boost reaches full strength. `0` is a hard step at `--threshold`, not an error |
 | `--max-boost` | 3.0 | total-boost ceiling in stops (soft shoulder) |
 | `--chroma` | 0.3 | RGB gain saturation, 0..1 (0 = neutral, 1 = full per-channel colour) |
@@ -106,8 +121,9 @@ Per-command flags on top of those: `convert` takes `-o PATH` (default `<jpg-base
 the file it just wrote) and `--json` (machine-readable result on stdout). `batch` takes `-j N`
 (parallel jobs, defaulting to what this machine's free memory and core count allow — see below),
 `-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
-`inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
-parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
+`inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…,"compatibility":…}`,
+`inspect` dumps the parsed lens profile of an ARW or the gain-map report of a JPEG.
+`extract-gainmap` takes `-o PATH` and `--lift`.
 
 Every numeric flag is range-checked: a value outside its accepted range exits `2` (usage) with a
 message naming the flag, rather than being silently clamped downstream or coerced back to the
@@ -159,9 +175,8 @@ every stage boundary, so long batches cancel promptly.
 
 ### Extending the pipeline
 
-`New` wires four swappable stages onto a `Converter`. Replace any of them to plug in custom
-behaviour — e.g. a different raw handler, or an alternative Ultra HDR generator (libultrahdr,
-ISO 21496-1):
+`New` wires six swappable stages onto a `Converter`. Replace any of them to plug in custom
+behaviour — e.g. a different raw handler, or an Ultra HDR encoder that shells out to libultrahdr:
 
 ```go
 type RawDecoder interface {
@@ -169,6 +184,12 @@ type RawDecoder interface {
 }
 type LensCorrector interface {
     Correct(ctx context.Context, img *Image, arwPath string) (*Image, error)
+}
+type Registrar interface {
+    Register(ctx context.Context, ref, mov *Image) (*Image, Registration, error)
+}
+type BaseFixer interface {
+    FixBase(ctx context.Context, baseJPEG []byte, sdrLinear, rawLinear *Image) (BaseFix, error)
 }
 type HDRRenderer interface {
     Render(ctx context.Context, sdrLinear, rawLinear *Image) (*Image, error)
@@ -182,10 +203,19 @@ conv.Encoder = myLibUltraHDREncoder{}   // keep the rest of the pipeline
 res, err := conv.Convert(ctx, in)
 ```
 
-The default implementations are exported constructors (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`,
-`NewRawBoostRenderer`, `NewGoEncoder`), so a custom stage can wrap and delegate to them.
-(`NewHighlightRenderer` is kept as a deprecated alias for `NewRawBoostRenderer`: it never built the
-`highlight` mode — use `--hdr-mode highlight`, or `Options.Mode = HDRHighlight`, for that.)
+`Registrar` and `BaseFixer` are the two that may be nil — `New` leaves them nil when
+`Options.Register` is false and `Options.BaseFix` is off — and nil means that step does not happen.
+A `BaseFixer` returns the new base and the linear image that goes with it in one value, and the gain
+map **must** be computed from that `SDRLinear`; hand-wiring the stage and keeping the old linear
+image applies the highlight correction twice, silently. The default implementations are exported
+constructors (`NewLibRawDecoder`, `NewEmbeddedLensCorrector`, `NewAffineRegistrar`,
+`NewHighlightBaseFixer`, `NewRawBoostRenderer`, `NewGoEncoder`), so a custom stage can wrap and
+delegate to them. (`NewHighlightRenderer` is kept as a deprecated alias for `NewRawBoostRenderer`:
+it never built the `highlight` mode — use `--hdr-mode highlight`, or `Options.Mode = HDRHighlight`,
+for that.)
+
+A configured `Converter` is safe for concurrent use by many goroutines; its own fields must not be
+mutated while a conversion is running.
 
 ## Repository layout
 
@@ -194,15 +224,19 @@ The default implementations are exported constructors (`NewLibRawDecoder`, `NewE
 cmd/arw2uhdr         the CLI (thin dispatcher over internal/cli)
 internal/
   cli                command implementations
-  raw                LibRaw cgo decode
+  opts               the option vocabulary the CLI and tools share
+  raw                LibRaw cgo decode, behind //go:build cgo with a pure-Go stub
   sonylens           ARW lens-metadata parse + geometric/photometric warp
   register           residual affine registration
+  basefix            clipped-highlight repair of the SDR base (--base-fix)
   hdrbuild           HDR-linear rendition
   gainmap            gain-map compute / reconstruct
-  ultrahdr           JPEG_R container writer + verify
+  ultrahdr           JPEG_R container writer, ISO 21496-1 segment, verify
   imaging            float32 RGB image, parallel loops, box blur
-  color              sRGB transfer functions
+  color              colour spaces: transfer functions and primaries matrices
+  icc                ICC profile parse/build, and identifying a JPEG's colour space
   xmath              shared numeric helpers
+  specmeasure        real-capture measurements behind the spec fixes (tests only)
 tools/               dev/debug commands (showcase, warptest, gmtest, …)
 docs/                research notes and design
 ```
@@ -212,12 +246,37 @@ docs/                research notes and design
 - Needs the full-resolution camera JPEG (shoot RAW+JPEG); the small preview embedded in the ARW is
   too low-res to serve as the SDR base.
 - Output is Ultra HDR v1 (`hdrgm` XMP + MPF), read by Android 14+, Chrome, Google Photos, and most
-  gain-map-aware viewers. ISO 21496-1 is a possible future addition.
+  gain-map-aware viewers, plus an ISO 21496-1 metadata segment on both images.
+- The ISO segment is not decoration. The default per-channel gain map needs three values per
+  property, which `hdrgm` XMP can only express as `rdf:Seq` elements, and libultrahdr's XMP reader
+  looks at `rdf:Description` attributes only — so without the segment it refuses the file outright
+  ("could not find attribute `hdrgm:GainMapMax`"). libultrahdr v1.4.0 and later read the ISO block
+  in preference to the XMP, which is what makes a per-channel map readable by both parser families;
+  Skia — Chrome, Android's `ImageDecoder` — reads either form. `verify` and `inspect` print which
+  families can read a given file, and `convert` warns on stderr whenever the answer is not "all".
+- The gain map is written at full resolution, where the Ultra HDR spec recommends quarter
+  dimensions. That is a deliberate deviation, measured across the seven RX100M7 test scenes:
+  structure retained at full resolution versus ¼ ranges from +69% (DSC02028) down to +13%
+  (DSC01617), with p99 differences up to 0.322 stops. The cost is file size — `--gainmap-scale 4`
+  takes the spec's recommendation.
 - Lens correction is verified on the RX100M7; other bodies should work through the same parser but
-  are untested. Vignetting correction is parsed but off by default (its scale isn't validated yet).
+  are untested. Vignetting correction is parsed and correct — it reproduces darktable's to 4.44e-16
+  — but stays off by default because the camera JPEG already carries it; see the flag table.
 - EXIF orientation (portrait shots) is preserved end-to-end.
 
 ## CI
 
-`ci/github-actions-ci.yml` runs gofmt / vet / golangci-lint / `test -race` / build with LibRaw
-installed. Move it to `.github/workflows/ci.yml` to activate.
+`ci/github-actions-ci.yml` describes a GitHub Actions job that would run gofmt, `go vet`,
+golangci-lint, `go test -race` and a build with LibRaw installed, then repeat build/vet/test with
+`CGO_ENABLED=0` and cross-compile to `windows/arm64` and `darwin/arm64` — the same set `make check`
+runs.
+
+**Nothing in that file runs.** It is committed under `ci/` rather than `.github/workflows/` because
+the token used to push the branch lacks the `workflow` scope, and GitHub rejects a push that adds or
+changes a workflow file without it. Until someone with that scope moves it, `make check` is enforced
+by developer discipline alone and no commit on this repository has been gated by anything. To
+activate:
+
+```
+mkdir -p .github/workflows && git mv ci/github-actions-ci.yml .github/workflows/ci.yml
+```
