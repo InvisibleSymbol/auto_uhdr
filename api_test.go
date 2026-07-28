@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	stdcolor "image/color"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/invis/arw2uhdr"
@@ -153,6 +155,83 @@ func TestZeroConverterIsDiagnosedNotPanicked(t *testing.T) {
 	})
 	if !errors.Is(err, arw2uhdr.ErrNoStage) {
 		t.Errorf("ConvertStreams on the zero Converter: got %v, want ErrNoStage", err)
+	}
+}
+
+// --- A11: one Converter, many goroutines ------------------------------------------------
+
+// TestConverterIsSafeForConcurrentUse pins the guarantee the package doc makes and batch
+// mode spends: batch shares one Converter across a worker pool sized from the core count, so
+// a stage holding per-conversion state on its receiver would not fail — it would silently
+// render one worker's frame with another worker's numbers. Until this test, nothing in the
+// suite ran two conversions at once, and the claim was documentation only.
+//
+// Registration stays on, as it is by default, because [arw2uhdr.SceneRegistrar] is the
+// interface most easily implemented by mutating the receiver rather than returning a copy,
+// and that mistake is invisible unless two goroutines specialise the same stage at once.
+// The reference rendition is taken sequentially first so the parallel runs are compared
+// against known-good bytes: eight goroutines agreeing only with each other would also be
+// satisfied by eight goroutines sharing one corrupted intermediate.
+func TestConverterIsSafeForConcurrentUse(t *testing.T) {
+	const workers = 8
+	dir := t.TempDir()
+	jpgPath := filepath.Join(dir, "in.jpg")
+	writeTinyJPEG(t, jpgPath, 64, 48)
+
+	o := arw2uhdr.DefaultOptions()
+	// The estimator's default 1400px working width would upscale this 64x48 frame by 20x and
+	// spend ~0.6s per conversion doing it, which is 20s of test under -race. Estimating at the
+	// frame's own size keeps the same stage and the same ForScene copy on the same code path,
+	// and the affine it fits is irrelevant here — only that nine runs agree on it.
+	o.RegisterTuning = arw2uhdr.RegisterTuning{WorkWidth: 64, Patch: 8, SearchRad: 2, GridX: 4, GridY: 3}
+	conv := arw2uhdr.New(o)
+	conv.Decoder = fakeDecoder{w: 64, h: 48}
+	conv.Corrector = identityCorrector{}
+
+	run := func(out string) ([]byte, error) {
+		if _, err := conv.Convert(context.Background(), arw2uhdr.Input{
+			ARW: "unused.arw", JPEG: jpgPath, Output: out,
+		}); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(out)
+	}
+
+	want, err := run(filepath.Join(dir, "reference.jpg"))
+	if err != nil {
+		t.Fatalf("the sequential reference conversion failed: %v", err)
+	}
+	if len(want) == 0 {
+		t.Fatal("the reference conversion wrote nothing, so comparing against it would pass vacuously")
+	}
+
+	got, errs := make([][]byte, workers), make([]error, workers)
+	// The goroutines wait on a closed channel rather than starting as they are spawned, so
+	// the conversions overlap instead of the first finishing while the eighth is still being
+	// created — a 64x48 frame converts in single-digit milliseconds.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			got[i], errs[i] = run(filepath.Join(dir, fmt.Sprintf("out%d.jpg", i)))
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Errorf("goroutine %d: Convert: %v", i, errs[i])
+			continue
+		}
+		if !bytes.Equal(got[i], want) {
+			t.Errorf("goroutine %d wrote %d bytes against the sequential run's %d and they "+
+				"differ: a shared stage carried state from one conversion into another",
+				i, len(got[i]), len(want))
+		}
 	}
 }
 

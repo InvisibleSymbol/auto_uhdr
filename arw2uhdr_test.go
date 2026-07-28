@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	stdcolor "image/color"
 	"image/jpeg"
@@ -269,6 +270,107 @@ func TestOneNegativeRawSampleDoesNotFlattenTheGainMap(t *testing.T) {
 	if d := math.Abs(clean.MaxBoostStops - poisoned.MaxBoostStops); d > 1e-3 {
 		t.Errorf("one negative RAW sample moved the whole gain map by %v stops: %v vs %v",
 			d, poisoned.MaxBoostStops, clean.MaxBoostStops)
+	}
+}
+
+// limitDecoder reports a per-frame LinearLimit alongside a raw whose relationship to the base
+// changes character across it. Below limitPoisonFrom the SDR/RAW ratio is the tone-dependent
+// 0.8+3.2t a genuine exposure difference produces; above it every sample sits at a flat 0.9,
+// implying a ratio near 1 — which is what LibRaw's blend_highlights leaves behind when it
+// rebuilds a clipped channel out of its unclipped neighbours. So a limit of 0.45 must exclude
+// that block from the anchor fit and a limit of 1.0 ("linear all the way up") must let it in.
+//
+// rampDecoder cannot stand in for this. Below its clip line its raw equals the base's linear
+// value exactly, so the ratio is 1 everywhere and dropping the high-RAW samples changes
+// nothing; above it the base sits at linear 1.0, which fitAnchor's anchorClipLin threshold
+// already drops whatever the limit says. Neither half can register a limit at all.
+type limitDecoder struct {
+	w, h  int
+	limit float64
+}
+
+// limitPoisonFrom is a tone, not a RAW level: the base ramps linearly with the row, so the
+// block starts at 60% height and ends where anchorClipLin drops the base at 0.95. That leaves
+// roughly a third of the frame both above the 0.45 limit and below the clip threshold, which
+// is the only region where the limit can decide anything.
+const limitPoisonFrom = 0.60
+
+func (d limitDecoder) Decode(_ context.Context, _ string) (*arw2uhdr.Image, *arw2uhdr.RawMeta, error) {
+	im := &arw2uhdr.Image{W: d.w, H: d.h, Pix: make([]float32, d.w*d.h*3)}
+	for y := range d.h {
+		t := float64(y) / float64(d.h-1)
+		v := float32(t / (0.8 + 3.2*t))
+		if t >= limitPoisonFrom {
+			v = 0.9
+		}
+		for x := range d.w {
+			i := (y*d.w + x) * 3
+			im.Pix[i], im.Pix[i+1], im.Pix[i+2] = v, v, v
+		}
+	}
+	return im, &arw2uhdr.RawMeta{Model: "FAKE", Width: d.w, Height: d.h, LinearLimit: d.limit}, nil
+}
+
+// TestRawLinearLimitReachesTheRendition pins the one link in the chain that has no other
+// witness: RawMeta.LinearLimit -> Scene.Raw -> hdrRenderer.ForScene -> hdrbuild's anchor
+// filter. hdrbuild's own tests set Options.RawLinearLimit directly and the library's tests
+// use decoders that never report one, so deleting the assignment in ForScene left the whole
+// suite green except for the sample-gated measurements, which do not run without an ARW.
+//
+// A dropped limit does not fail: it renders every frame as if LibRaw's reconstructed
+// highlights were real measurements, which is the finding that put the field there.
+func TestRawLinearLimitReachesTheRendition(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	const W, H = 64, 64
+	// clipRow 1.0 leaves the base a clean linear ramp: the tone at which the anchor is
+	// evaluated has to come from the RAW's limit, not from where the base happens to clip.
+	writeRampJPEG(t, jpg, W, H, 1.0)
+
+	opts := arw2uhdr.DefaultOptions()
+	opts.Register = false
+	run := func(limit float64) (*arw2uhdr.Result, []byte) {
+		out := filepath.Join(dir, fmt.Sprintf("out-%.2f.jpg", limit))
+		conv := arw2uhdr.New(opts)
+		conv.Decoder = limitDecoder{w: W, h: H, limit: limit}
+		conv.Corrector = identityCorrector{}
+		res, err := conv.Convert(context.Background(),
+			arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+		if err != nil {
+			t.Fatalf("Convert(limit=%v): %v", limit, err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, data
+	}
+
+	limited, limitedData := run(0.45)
+	unlimited, unlimitedData := run(1.0)
+	if limited.Render == nil || unlimited.Render == nil {
+		t.Fatal("the default renderer reported no RenderStats, so the anchor cannot be compared")
+	}
+	t.Logf("anchor at white: limit 0.45 -> %.4f, limit 1.00 -> %.4f; max boost %.4f vs %.4f stops; "+
+		"%d vs %d bytes", limited.Render.AnchorAtWhite[0], unlimited.Render.AnchorAtWhite[0],
+		limited.MaxBoostStops, unlimited.MaxBoostStops, len(limitedData), len(unlimitedData))
+
+	// The anchor is the number the limit exists to protect, so assert on it rather than only
+	// on the bytes: the reconstructed block claims a ratio near 1 where the clean tones below
+	// it imply ~0.8+3.2*0.60, and letting it into the fit drags the anchor down by more than
+	// the whole spread of measured limits could account for.
+	if got, floor := limited.Render.AnchorAtWhite[0], 0.8*(0.8+3.2*limitPoisonFrom); got < floor {
+		t.Errorf("with LinearLimit 0.45 the anchor at white is %.4f, want >= %.4f: the "+
+			"reconstructed highlights got into the fit, so the limit never reached hdrbuild",
+			got, floor)
+	}
+	if got := unlimited.Render.AnchorAtWhite[0]; got > 1.5 {
+		t.Fatalf("even at LinearLimit 1.0 the anchor at white is %.4f, so the reconstructed "+
+			"block never poisoned anything and this test measured nothing", got)
+	}
+	if bytes.Equal(limitedData, unlimitedData) {
+		t.Error("the same scene decoded at LinearLimit 0.45 and 1.0 produces byte-identical " +
+			"output: the per-frame limit is reported but not acted on")
 	}
 }
 
