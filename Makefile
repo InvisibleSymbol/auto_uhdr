@@ -42,12 +42,19 @@ lint:
 # Nothing else stops one stray import from quietly poisoning them all again, which is how
 # this got broken the first time -- hence the cross-compile, which is what actually fails
 # when a cgo dependency creeps back in.
+#
+# The test run is here and not in `test` because internal/raw/decode_nocgo_test.go carries
+# //go:build !cgo, so the ordinary `go test ./...` never compiles it: the file that pins the
+# ErrNoCGO sentinel, its message and the pure-Go surface had no execution path at all. It is
+# cheap to add -- 16s for the whole tree, because without a decoder every real-data
+# measurement skips -- and it is the only thing that runs the stub's own tests.
 nocgo:
 	CGO_ENABLED=0 $(GO) build ./...
 	CGO_ENABLED=0 $(GO) vet ./...
+	CGO_ENABLED=0 $(GO) test ./... -count=1
 	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build ./...
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build ./...
-	@echo "pure-Go build and cross-compiles ok"
+	@echo "pure-Go build, tests and cross-compiles ok"
 
 # Everything CI enforces.
 check: vet lint nocgo test

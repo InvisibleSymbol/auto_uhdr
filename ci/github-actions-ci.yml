@@ -1,13 +1,16 @@
 # GitHub Actions workflow for arw2uhdr.
 #
 # Committed here rather than at .github/workflows/ci.yml because the token used
-# to push this branch lacks the `workflow` scope. To enable CI, move this file:
+# to push this branch lacks the `workflow` scope; GitHub rejects the push outright
+# when a workflow file is added or changed without it. Until someone with that scope
+# moves the file, NOTHING IN THIS FILE RUNS -- `make check` is enforced by developer
+# discipline alone. To enable it:
 #     mkdir -p .github/workflows && git mv ci/github-actions-ci.yml .github/workflows/ci.yml
 name: ci
 
 on:
   push:
-    branches: [main, refactor]
+    branches: [main, refactor, refactor-2]
   pull_request:
 
 jobs:
@@ -45,9 +48,14 @@ jobs:
       # internal/raw hides LibRaw behind //go:build cgo so the eleven pure-Go packages stay
       # usable without a C toolchain. Only a cross-compile actually fails when a cgo
       # dependency creeps back into one of them, which is how this got broken the first time.
-      - name: Build without cgo, and cross-compile
+      #
+      # The test run is not redundant with "Test" above: decode_nocgo_test.go is //go:build
+      # !cgo, so the cgo run never compiles it. It costs ~16s, since every real-data
+      # measurement skips when there is no decoder to run it.
+      - name: Build and test without cgo, and cross-compile
         run: |
           CGO_ENABLED=0 go build ./...
           CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test ./... -count=1
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
