@@ -26,10 +26,7 @@ const isoScene = "DSC01617"
 func encodeScene(t *testing.T, o arw2uhdr.Options, eo ultrahdr.Options) ([]byte, gainmap.Metadata) {
 	t.Helper()
 	ctx := context.Background()
-	sc, err := loadScene(ctx, isoScene, o)
-	if err != nil {
-		t.Fatalf("%s: %v", isoScene, err)
-	}
+	sc := mustScene(ctx, t, isoScene, o)
 	hdr, err := sc.render(ctx, o)
 	if err != nil {
 		t.Fatalf("%s: render: %v", isoScene, err)

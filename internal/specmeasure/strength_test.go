@@ -91,10 +91,7 @@ func TestStrengthDialIsLiveOnRealScenes(t *testing.T) {
 	for _, name := range sceneNames {
 		// Decode/lens/register once per scene: none of it depends on strength.
 		base := arw2uhdr.DefaultOptions()
-		sc, err := loadScene(ctx, name, base)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+		sc := mustScene(ctx, t, name, base)
 		for _, s := range strengthSweep {
 			o := arw2uhdr.DefaultOptions()
 			o.Strength = s
@@ -227,10 +224,7 @@ func TestStrengthOneIsUnchangedOnRealScenes(t *testing.T) {
 	o := arw2uhdr.DefaultOptions() // Strength 1.0
 
 	for _, name := range sceneNames[:2] { // two scenes is enough to pin a byte-identity claim
-		sc, err := loadScene(ctx, name, o)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+		sc := mustScene(ctx, t, name, o)
 		hdr, err := sc.render(ctx, o)
 		if err != nil {
 			t.Fatalf("%s: render: %v", name, err)
