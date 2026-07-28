@@ -147,13 +147,35 @@ func TestBatchExitCodePropagation(t *testing.T) {
 		{"write", map[string]error{"A.ARW": stageErr(arw2uhdr.StageWrite)}, ExitWrite},
 		{"unstaged error falls back to encode", map[string]error{"A.ARW": errors.New("plain")}, ExitEncode},
 		{
-			"differing codes take the lowest (earliest) stage",
+			"differing codes take the earliest stage",
 			map[string]error{
 				"A.ARW": stageErr(arw2uhdr.StageWrite),
 				"B.ARW": stageErr(arw2uhdr.StageDecode),
 				"C.ARW": stageErr(arw2uhdr.StageEncode),
 			},
 			ExitDecode,
+		},
+		// The case above is satisfied by either rule: decode (4) is both the earliest stage and
+		// the lowest code. The two below are not. Registration and base repair run between lens
+		// and render but took the next free codes (9 and 10), so here the earliest stage carries
+		// the numerically larger one, and note comparing codes instead of [stageRank] reports
+		// ExitWrite and ExitRender -- a script told to look at the write path for a run that
+		// never got past registration.
+		{
+			"register beats write, though its code is higher",
+			map[string]error{
+				"A.ARW": stageErr(arw2uhdr.StageWrite),
+				"B.ARW": stageErr(arw2uhdr.StageRegister),
+			},
+			ExitRegister,
+		},
+		{
+			"basefix beats render, though its code is higher",
+			map[string]error{
+				"A.ARW": stageErr(arw2uhdr.StageBaseFix),
+				"B.ARW": stageErr(arw2uhdr.StageRender),
+			},
+			ExitBaseFix,
 		},
 	}
 	for _, tc := range cases {
