@@ -203,6 +203,8 @@ var enumFlags = []struct {
 		func(o arw2uhdr.Options) string { return opts.Demosaics.Name(o.Demosaic) }},
 	{"lens", opts.Lenses.List(), spellings(opts.Lenses),
 		func(o arw2uhdr.Options) string { return opts.Lenses.Name(o.Lens) }},
+	{"source-space", opts.Spaces.List(), spellings(opts.Spaces),
+		func(o arw2uhdr.Options) string { return opts.Spaces.Name(o.SourceSpace) }},
 }
 
 func spellings[T comparable](n opts.Names[T]) []string {
@@ -279,6 +281,138 @@ func TestEnumFlagsAcceptExactlyTheTableSpellings(t *testing.T) {
 			if !strings.Contains(ee.Message, ef.list) {
 				t.Errorf("--%s %q: message %q does not offer %q", ef.flag, bad, ee.Message, ef.list)
 			}
+		}
+	}
+}
+
+// --source-space and --base-fix are the two Options the library grew without a flag: a CLI
+// user could not reach Options.SourceSpace or Options.BaseFix at all, so the S4 colour fix
+// and the base-highlight repair shipped as library-only features of a tool whose product is
+// the command line. The tests below pin the wiring in the terms the fields are documented in.
+
+// TestSourceSpaceFlagMapsToColorSpace names the ColorSpace constants, which the shared
+// enum-flag tests above cannot: they read the resolved value back through the same
+// opts.Spaces table that produced it, so a table pairing "display-p3" with SpaceAdobeRGB
+// would round-trip cleanly and still linearize every Display P3 base through the wrong
+// transfer function — which is the S4 error this flag exists to let a user correct.
+func TestSourceSpaceFlagMapsToColorSpace(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want arw2uhdr.ColorSpace
+	}{
+		{"unknown", arw2uhdr.SpaceAuto},
+		{"srgb", arw2uhdr.SpaceSRGB},
+		{"linear-srgb", arw2uhdr.SpaceLinearSRGB},
+		{"display-p3", arw2uhdr.SpaceDisplayP3},
+		{"adobe-rgb", arw2uhdr.SpaceAdobeRGB},
+		{"bt2020", arw2uhdr.SpaceBT2020},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			o, err := parseOpts(t, "-source-space", tc.arg)
+			if err != nil {
+				t.Fatalf("--source-space %s rejected: %v", tc.arg, err)
+			}
+			if o.SourceSpace != tc.want {
+				t.Errorf("--source-space %s resolved to %v (%d), want %v (%d)",
+					tc.arg, o.SourceSpace, uint8(o.SourceSpace), tc.want, uint8(tc.want))
+			}
+			if err := o.Validate(); err != nil {
+				t.Errorf("--source-space %s produced options the library rejects: %v", tc.arg, err)
+			}
+		})
+	}
+}
+
+// TestSourceSpaceFlagRejectsUnknownSpace covers the values a user is most likely to type
+// that the flag does not take. "p3" and "rec709" are the interesting ones: internal/color's
+// own parser accepts both as aliases, and the flag deliberately does not, because
+// opts.Names matches exactly like every other enum flag here. That only works if the
+// rejection prints the six spellings that would have worked.
+func TestSourceSpaceFlagRejectsUnknownSpace(t *testing.T) {
+	for _, bad := range []string{"nonsense", "sRGB", "p3", "rec709", "auto"} {
+		err := parseOptsErr(t, "-source-space", bad)
+		var ee *ExitError
+		if !errors.As(err, &ee) || ee.Code != ExitUsage {
+			t.Errorf("--source-space %q: got %v, want a usage ExitError", bad, err)
+			continue
+		}
+		if !strings.Contains(ee.Message, opts.Spaces.List()) {
+			t.Errorf("--source-space %q: message %q does not offer %q", bad, ee.Message, opts.Spaces.List())
+		}
+		if !strings.Contains(ee.Message, `"`+bad+`"`) {
+			t.Errorf("--source-space %q: message %q does not quote the rejected value", bad, ee.Message)
+		}
+	}
+}
+
+// TestBaseFixFlagFlipsTheOption checks both directions explicitly. --base-fix is positive
+// sense with a false default because DefaultOptions leaves BaseFix off — unlike
+// --no-register, whose option defaults on — so `-base-fix=false` has to be a legal way to
+// say the default rather than a value the flag quietly inverts.
+func TestBaseFixFlagFlipsTheOption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"unset", nil, false},
+		{"set", []string{"-base-fix"}, true},
+		{"explicit true", []string{"-base-fix=true"}, true},
+		{"explicit false", []string{"-base-fix=false"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseOpts(t, tc.args...)
+			if err != nil {
+				t.Fatalf("%v: %v", tc.args, err)
+			}
+			if o.BaseFix != tc.want {
+				t.Errorf("%v resolved BaseFix to %v, want %v", tc.args, o.BaseFix, tc.want)
+			}
+		})
+	}
+}
+
+// TestNewFlagsLeaveTheLibraryDefaults is the other half: adding two flags must not move the
+// conversion anybody already runs. Both defaults are read back from DefaultOptions rather
+// than written out, so this stays true if the library changes its mind about either.
+func TestNewFlagsLeaveTheLibraryDefaults(t *testing.T) {
+	o, err := parseOpts(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := arw2uhdr.DefaultOptions()
+	if o.SourceSpace != def.SourceSpace {
+		t.Errorf("--source-space unset resolves to %v, but DefaultOptions has %v", o.SourceSpace, def.SourceSpace)
+	}
+	if o.BaseFix != def.BaseFix {
+		t.Errorf("--base-fix unset resolves to %v, but DefaultOptions has %v", o.BaseFix, def.BaseFix)
+	}
+	if o.SourceSpace != arw2uhdr.SpaceAuto {
+		t.Errorf("the unset default is %v, not SpaceAuto: identifying the space from the file "+
+			"is the only default that does not silently assert something about the base", o.SourceSpace)
+	}
+	if o.BaseFix {
+		t.Error("--base-fix must be off by default: it replaces the camera's own base JPEG, " +
+			"which is the one thing an Ultra HDR conversion promises to leave alone")
+	}
+}
+
+// TestVignettingHelpIsNotExperimental pins the correction to a help string that read "apply
+// experimental radial vignetting correction". The word was wrong twice over: the
+// implementation reproduces darktable's to 4.44e-16 relative error (review finding R5), and
+// what is actually wrong with turning it on is not that it is untested but that the camera
+// JPEG has already had the correction applied, so this one double-corrects.
+func TestVignettingHelpIsNotExperimental(t *testing.T) {
+	usage := registered(t, "vignetting").Usage
+	for _, banned := range []string{"experimental", "unvalidated"} {
+		if strings.Contains(usage, banned) {
+			t.Errorf("--vignetting help still calls the correction %q: %q", banned, usage)
+		}
+	}
+	for _, want := range []string{"already", "corner"} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("--vignetting help %q is missing %q: the reason not to use it is the "+
+				"double correction, and the help has to say so", usage, want)
 		}
 	}
 }

@@ -131,4 +131,35 @@ var (
 			{"off", arw2uhdr.LensOff},
 		},
 	}
+
+	// Spaces are the --source-space spellings.
+	Spaces = colourSpaceNames()
 )
+
+// colourSpaceNames builds the --source-space vocabulary from the library's own list.
+//
+// This is the one table that is derived rather than written out, because ColorSpace is the
+// one enum that already carries a canonical spelling of its own:
+// [arw2uhdr.ColorSpace.String] prints it and [arw2uhdr.ColorSpace.UnmarshalText] parses it
+// back. A literal table here would be a second vocabulary for the same values, which is the
+// exact failure this package was created to remove, and [arw2uhdr.Spaces] is documented as
+// the list a front end should offer.
+//
+// One consequence worth recording: internal/color's parser also accepts aliases ("p3",
+// "rec709"), and the flag does not, because [Names.Parse] matches exactly like every other
+// enum flag here. Rejecting "p3" with the six accepted spellings printed is a worse fit for
+// a config file than for a command line, and a command line is what this table spells.
+//
+// [arw2uhdr.SpaceAuto] leads, both because every table here lists the shipped default first
+// and because it is what [arw2uhdr.DefaultOptions] leaves SourceSpace at. Spaces() excludes
+// it deliberately — it is a request to identify the space from the file, not a space — so it
+// is prepended rather than filtered in.
+func colourSpaceNames() Names[arw2uhdr.ColorSpace] {
+	known := arw2uhdr.Spaces()
+	pairs := make([]named[arw2uhdr.ColorSpace], 0, len(known)+1)
+	pairs = append(pairs, named[arw2uhdr.ColorSpace]{arw2uhdr.SpaceAuto.String(), arw2uhdr.SpaceAuto})
+	for _, s := range known {
+		pairs = append(pairs, named[arw2uhdr.ColorSpace]{s.String(), s})
+	}
+	return Names[arw2uhdr.ColorSpace]{what: "source colour space", pairs: pairs}
+}

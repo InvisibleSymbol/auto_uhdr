@@ -53,6 +53,33 @@ func tables() []table {
 			values:  func() []any { return boxed(Lenses.Values()) },
 			shipped: def.Lens,
 		},
+		{
+			option:  "source-space",
+			list:    Spaces.List,
+			names:   func() []string { return names(Spaces) },
+			parse:   func(s string) (any, error) { v, err := Spaces.Parse(s); return v, err },
+			values:  func() []any { return boxed(Spaces.Values()) },
+			shipped: def.SourceSpace,
+		},
+	}
+}
+
+// TestSpacesSpellsEveryColorSpaceAsItPrints is what replaces the literal table the other
+// four have: the derivation is only safe while every entry's spelling is the value's own
+// String(), and while SpaceAuto — which arw2uhdr.Spaces() omits — is still reachable.
+func TestSpacesSpellsEveryColorSpaceAsItPrints(t *testing.T) {
+	want := append([]arw2uhdr.ColorSpace{arw2uhdr.SpaceAuto}, arw2uhdr.Spaces()...)
+	got := Spaces.Values()
+	if len(got) != len(want) {
+		t.Fatalf("--source-space covers %v, want %v", got, want)
+	}
+	for i, v := range want {
+		if got[i] != v {
+			t.Errorf("--source-space value %d is %v, want %v", i, got[i], v)
+		}
+		if name := Spaces.Name(v); name != v.String() {
+			t.Errorf("--source-space spells %v as %q, but the type prints it as %q", v, name, v.String())
+		}
 	}
 }
 

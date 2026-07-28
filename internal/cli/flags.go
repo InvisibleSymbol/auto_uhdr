@@ -47,6 +47,9 @@ type convertFlags struct {
 	gmScale    int
 	neutralize bool
 
+	sourceSpace string
+	baseFix     bool
+
 	demosaic    string
 	lens        string
 	vignetting  bool
@@ -131,9 +134,14 @@ func (c *convertFlags) register(fs *flag.FlagSet) {
 	fs.IntVar(&c.gmQuality, "gainmap-quality", d.GainMapQuality, "gain map JPEG quality 1-100")
 	fs.IntVar(&c.gmScale, "gainmap-scale", d.GainMapScale, "gain map downsample factor per dimension (1 = full res)")
 	fs.BoolVar(&c.neutralize, "neutralize", false, "neutralize per-channel colour in clipped highlights (RGB gain map)")
+	fs.StringVar(&c.sourceSpace, "source-space", opts.Spaces.Name(d.SourceSpace),
+		opts.Spaces.List()+" (colour space of the base JPEG's pixels; unknown reads it from the file's ICC profile or EXIF)")
+	fs.BoolVar(&c.baseFix, "base-fix", false,
+		"rebuild the SDR base's clipped highlights from the raw (+25-40% wall clock, and re-encodes the base JPEG, dropping its APP2/MPF segments)")
 	fs.StringVar(&c.demosaic, "demosaic", opts.Demosaics.Name(d.Demosaic), opts.Demosaics.List())
 	fs.StringVar(&c.lens, "lens", opts.Lenses.Name(d.Lens), opts.Lenses.List())
-	fs.BoolVar(&c.vignetting, "vignetting", false, "apply experimental radial vignetting correction")
+	fs.BoolVar(&c.vignetting, "vignetting", false,
+		"apply Sony's radial vignetting profile to the raw; the camera JPEG already has it, so this double-corrects by +0.43 to +0.81 stops at the corner")
 	fs.BoolVar(&c.noRegister, "no-register", false, "skip residual registration (debug)")
 	fs.Float64Var(&c.chroma, "chroma", d.Chroma, "raw mode RGB gain saturation 0..1 (0 = neutral, 1 = full per-channel)")
 	fs.BoolVar(&c.chromaTrack, "chroma-track", d.ChromaTrack, "ramp --chroma with JPEG brightness (peak in clipped highlights)")
@@ -251,8 +259,14 @@ func (c *convertFlags) options() (arw2uhdr.Options, error) {
 	if o.Lens, err = parseEnum("lens", opts.Lenses, c.lens); err != nil {
 		return o, err
 	}
+	// "unknown" is a value here, not a failure to parse: it is what SpaceAuto prints, and it
+	// resolves per file rather than here. Options.Validate accepts it for the same reason.
+	if o.SourceSpace, err = parseEnum("source-space", opts.Spaces, c.sourceSpace); err != nil {
+		return o, err
+	}
 
 	o.Vignetting = c.vignetting
+	o.BaseFix = c.baseFix
 	o.Register = !c.noRegister
 	o.NoNeutralize = !c.neutralize
 	o.Chroma = c.chroma
