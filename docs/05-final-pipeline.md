@@ -40,7 +40,8 @@ sharpening halos — that wrong call led to the luma-0.45 recovery gate and its 
 
 Parallelized (warp, resize, register-apply, linearize, hdr-build, gain-map loops) across cores:
 **~10 s per 20 MP image** (from ~60–90 s single-threaded). Batch: 7 pairs in 62 s at `-j 2`
-(memory-bound: ~1.5 GB/job peak).
+(memory-bound: ~1.1 GiB/job peak at 19.96 MP, `wait4` `ru_maxrss`; `-j`'s default is derived from
+`MemAvailable` and `NumCPU`, not a constant).
 
 ## Verified end-to-end (all 7 sample pairs)
 
