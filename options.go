@@ -205,7 +205,15 @@ type Options struct {
 	//     shoulder that makes room for the recovered range starts below the clipping point.
 	//     [BaseFixStats] reports this per image; look at it rather than assume.
 	//   - It re-encodes a 20 MP JPEG, which is real time, and JPEG metadata that cannot be
-	//     carried across is named in [BaseFixStats.DroppedSegments].
+	//     carried across is named in [BaseFixStats.DroppedSegments] — APP2/MPF on all
+	//     seven samples. Measured end-to-end on this box: DSC01063 21.3 s -> 29.9 s and
+	//     DSC01220 20.1 s -> 27.7 s of wall clock, +25% total allocation.
+	//   - The re-encode is Go's [image/jpeg] at quality 95, which is not the camera's
+	//     encoder. The base shrinks from 11205128 to 5193645 bytes on DSC01063 and from
+	//     11030770 to 4509950 on DSC01220 — a little over half, before any of the repair
+	//     is counted. [BaseFixStats.BytesBefore] and [BaseFixStats.BytesAfter] report it.
+	//     Trading that much of the camera's own encoding for structure in 0.4%-10% of the
+	//     frame is a judgement call, which is the other reason this is opt-in.
 	//
 	// The gain map is recomputed against the repaired base — that is not optional, and
 	// [BaseFixer] explains what happens if a caller wiring this by hand gets it wrong.
