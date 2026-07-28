@@ -24,7 +24,8 @@ import (
 //  1. The job count is derived from MemAvailable and NumCPU through the affine model in
 //     memModel, whose coefficients are measured (see modelDefaultGC).
 //  2. The GC's heap growth target is lowered for the duration of a batch, which cuts peak
-//     RSS by 28% for no measurable CPU (see tuneGCForBatch).
+//     RSS by 43.7% and, on this workload, costs no CPU at all -- it saves 19.3% of it (see
+//     tuneGCForBatch).
 //
 // The second changes the first: a tuned run has a genuinely smaller per-job cost, so the
 // model comes in two calibrations and readMemInfo picks whichever one the run will use.
@@ -35,13 +36,39 @@ import (
 // own high-water mark of resident set size, the same value /proc/<pid>/status reports as
 // VmHWM. The kernel maintains it as RSS grows rather than sampling it, so it cannot miss a
 // spike; its resolution is one page. Each run converted the same four RX100M7 pairs
-// (5472x3648, 20.0 MP) with -o pointing at a scratch directory.
+// (5472x3648 = 19.96 MP, quoted as 20 MP throughout) with -o pointing at a scratch
+// directory, on a 2-core, 8023 MiB box with no swap. CPU is user+sys, because wall time on a
+// shared machine measures the other tenants.
 //
-//	          peak RSS      CPU (user+sys)
-//	-j 1      2453.0 MiB    88.2 s
-//	-j 2      4332.8 MiB    89.0 s
-//	-j 1 tuned 1911.8 MiB   89.3 s
-//	-j 2 tuned 3114.9 MiB   87.8 s
+//	                 peak RSS      CPU
+//	-j 1  stock      2364.7 MiB    168.0 s
+//	-j 2  stock      4538.8 MiB    188.7 s
+//	-j 4  stock      7438.6 MiB    187.6 s
+//	-j 1  tuned      1397.7 MiB    150.7 s
+//	-j 2  tuned      2553.3 MiB    152.3 s
+//	-j 4  tuned      4283.0 MiB    161.5 s
+//
+// The -j 4 stock run is the review's OOM case. It survived here, at 7438.6 MiB on an 8023 MiB
+// machine -- 92.7% of the box, with every other tenant's memory included in what was left. The
+// review's own 7478 MiB run on the same size of machine was killed. That 40 MiB either way
+// decides it is the finding, not a refutation of it: the shipped configuration was landing
+// within noise of the OOM killer and whether it died was up to what else happened to be
+// resident.
+//
+// # Where the memory goes
+//
+// GODEBUG=gctrace=1 over a two-pair run, stock GC, is what chose the mechanism:
+//
+//	max heap at GC start      1910 MiB
+//	max LIVE heap after mark   913 MiB
+//	garbage held at peak       997 MiB   (52.2% of the peak heap)
+//	peak RSS                  2441 MiB
+//	RSS above the Go heap      531 MiB   (21.8% of peak RSS)
+//
+// So a majority of the peak is garbage the collector had not got to yet, not live data --
+// which is what makes a GC knob the right instrument and a job-count cap the wrong one. The
+// 531 MiB above the Go heap is LibRaw's own malloc (the RAW develop is cgo) plus runtime
+// overhead; no Go-side memory limit can see it. Both facts are load-bearing below.
 
 // memModel is peak RSS as an affine function of the job count: base + jobs*perJob. Two
 // calibrations exist because the GC policy moves both coefficients, and using the wrong one
@@ -62,23 +89,33 @@ type memModel struct {
 var (
 	// modelDefaultGC calibrates against the stock GC (GOGC=100), which is what runs when the
 	// user has set GOGC or GOMEMLIMIT themselves and tuneGCForBatch stands down.
-	//   perJob = peak(2) - peak(1)   = 4332.8 - 2453.0 = 1879.8 MiB
-	//   base   = 2*peak(1) - peak(2) = 4906.0 - 4332.8 =  573.2 MiB
-	modelDefaultGC = memModel{perJob: 1880 << 20, base: 573 << 20}
+	//   perJob = peak(2) - peak(1)   = 4538.8 - 2364.7 = 2174.1 MiB
+	//   base   = 2*peak(1) - peak(2) = 4729.4 - 4538.8 =  190.6 MiB
+	modelDefaultGC = memModel{perJob: 2174 << 20, base: 191 << 20}
 
 	// modelTunedGC calibrates against batchGCPercent, the policy tuneGCForBatch installs.
-	//   perJob = 3114.9 - 1911.8 = 1203.1 MiB
-	//   base   = 2*1911.8 - 3114.9 = 708.7 MiB
-	// The floor rises (a tighter heap target keeps less slack, so more of the floor is live
-	// rather than reclaimable) while the per-job cost falls by 36%. The second dominates from
-	// two jobs upward, which is the whole point.
-	modelTunedGC = memModel{perJob: 1203 << 20, base: 709 << 20, tuned: true}
+	//   perJob = 2553.3 - 1397.7 = 1155.6 MiB
+	//   base   = 2*1397.7 - 2553.3 = 242.1 MiB
+	// The marginal job costs 46.8% less than under the stock GC, which is the whole point:
+	// the same machine affords roughly twice the concurrency.
+	modelTunedGC = memModel{perJob: 1156 << 20, base: 242 << 20, tuned: true}
 )
+
+// Both calibrations are fitted on the 1- and 2-job runs rather than least-squares over all
+// three, and that is deliberate. Peak RSS is measurably sublinear above two jobs on this
+// 2-core box -- stock marginal is 2174 MiB/job from 1->2 but 1450 MiB/job from 2->4 -- because
+// four goroutines sharing two cores never all reach their allocation peak at the same instant,
+// so the sum of their sawtooths peaks below the sum of their peaks. That desynchronisation is
+// an artefact of asking for more jobs than there are cores, and autoJobs caps at NumCPU, so
+// the model is only ever evaluated where jobs genuinely do run at once. Fitting the linear
+// region keeps it honest there and merely conservative outside it: extrapolated to four jobs
+// the fits over-predict by 19.5% (stock) and 13.6% (tuned), which is the safe direction to be
+// wrong in.
 
 const (
 	// batchGCPercent is the heap growth target tuneGCForBatch installs, down from the stock
-	// 100. See tuneGCForBatch for the measurements that chose it.
-	batchGCPercent = 40
+	// 100. See tuneGCForBatch for the sweep that chose it.
+	batchGCPercent = 10
 
 	// usableNum/usableDen is the fraction of MemAvailable the default is allowed to plan
 	// against. MemAvailable is the kernel's *estimate* of what can be handed out without
@@ -283,29 +320,42 @@ func gcTuningApplies() bool {
 
 // tuneGCForBatch lowers the GC's heap growth target for the duration of a batch run.
 //
-// Measured on the four-pair batch, peak RSS from ru_maxrss and cost as CPU seconds
-// (user+sys, because wall time on a shared box measures the other tenants):
+// Swept on the four-pair batch at -j 2, peak RSS from ru_maxrss, cost as CPU seconds:
 //
-//	                        peak RSS    vs stock    CPU      vs stock
-//	stock (GOGC=100) -j 2   4332.8 MiB       --     89.0 s       --
-//	GOGC=40 -j 2            3114.9 MiB    -28.1%    87.8 s     -1.4%
-//	GOMEMLIMIT=2600MiB -j 2 3198.6 MiB    -26.2%    92.1 s     +3.4%
-//	GOMEMLIMIT=3400MiB -j 2 3907.6 MiB     -9.8%    93.0 s     +4.4%
+//	                        peak RSS    vs stock    CPU       vs stock
+//	stock (GOGC=100)        4538.8 MiB       --     188.7 s       --
+//	GOGC=40                 3446.3 MiB    -24.1%    160.1 s    -15.2%
+//	GOGC=20                 2853.2 MiB    -37.1%    152.3 s    -19.3%
+//	GOGC=10                 2553.3 MiB    -43.7%    152.3 s    -19.3%
+//	GOGC=5                  2393.2 MiB    -47.3%    153.6 s    -18.6%
+//	GOMEMLIMIT=2600MiB      3225.0 MiB    -28.9%    157.3 s    -16.6%
+//	GOMEMLIMIT=3400MiB      3934.5 MiB    -13.3%    166.5 s    -11.8%
 //
-// So the review's "modest throughput cost" for GOGC=40 measures, on this tree, as no cost at
-// all: 1.4% the wrong way is inside the run-to-run spread (87.8-93.0 s across six runs). The
-// pipeline's CPU is LibRaw's decode and float32 pixel maths, neither of which is GC work, so
-// collecting more often mostly costs cache traffic the workload was already paying.
+// The striking column is the CPU one: collecting ten times as often is not merely affordable
+// here, it is *faster* -- 19.3% less CPU than the stock GC. Two reasons, both properties of
+// this pipeline. The heap is dominated by large pointer-free pixel buffers ([]float32,
+// []uint8), and the collector does not scan pointer-free spans, so marking a 900 MiB live heap
+// costs well under a millisecond -- the gctrace cycles run 0.03+0.5+0.07 ms. Meanwhile the
+// memory a tighter target does not commit is memory the kernel never has to fault in and zero:
+// system time alone falls from 40.2 s to 7.3 s across that sweep. The GC work added is smaller
+// than the page-fault work removed.
 //
-// SetMemoryLimit was the expected answer -- a soft ceiling is a better-shaped tool than a
-// blunt collection-frequency change -- and it measured worse on both axes. The reason is
-// specific to this program and worth writing down: the RAW develop is cgo (LibRaw mallocs its
-// own buffers), and SetMemoryLimit governs only the Go runtime's memory. The two runs above
-// overshot their limits by 598 MiB and 508 MiB respectively -- consistently ~0.5 GiB of RSS
-// the limit cannot see -- so it would have to be set half a gigabyte below the RSS actually
-// wanted, guessed rather than derived, and it still costs 3-4% CPU forcing collections near
-// the limit. A limit that cannot observe a third of the thing it is limiting is the wrong
-// instrument here, so this uses SetGCPercent and the model is calibrated to it.
+// GOGC=10 is the knee. Below it the curve turns: GOGC=5 buys a further 6.3% of peak but starts
+// giving CPU back (153.6 s against 152.3 s), because at that point the collector is re-marking
+// a live heap that has not changed. So 10 is chosen as the last point that is at the CPU
+// minimum, not as the smallest number that fit.
+//
+// SetMemoryLimit was the expected answer, and on these numbers it is not disqualified on
+// performance -- GOMEMLIMIT=2600MiB lands at 3225.0 MiB for 157.3 s, comparable to GOGC=40.
+// It is rejected for a structural reason instead. A memory limit is an absolute byte budget,
+// but the quantity a user cares about is RSS, and the two differ here by everything the Go
+// runtime cannot see: the two runs overshot their limits by 625.0 MiB and 534.5 MiB, which is
+// LibRaw's cgo malloc. Converting "keep RSS under X" into a GOMEMLIMIT therefore means
+// subtracting a number that is not observable from inside the process and that moves with the
+// job count. Set it too high and it protects nothing; too low and the runtime is obliged to
+// keep collecting against a live heap it cannot shrink. SetGCPercent needs no such subtraction
+// -- it is a ratio, so it is scale-free across machines, sensor sizes and job counts, and it
+// measured at least as well. That is why the ceiling here is a rate, not a limit.
 //
 // The restore function puts the previous value back; batch is the whole process, but leaving
 // a global changed behind is how tests start affecting each other.
@@ -320,8 +370,11 @@ func tuneGCForBatch() (restore func()) {
 // jobsHelp is the -j flag's help text.
 //
 // It is built rather than written out because the per-job figure in it is the one number the
-// review caught drifting: the flag said "~1.5 GB RAM at 20 MP" while the measured cost was
-// ~2.35 GB, a 56% understatement, which is exactly what made -j 4 sound reasonable. Deriving
+// review caught drifting: the flag said "~1.5 GB RAM at 20 MP" while the marginal job under
+// the GC that flag shipped with measures 2174 MiB, a 41.5% understatement, which is exactly
+// what made -j 4 sound reasonable. (The review put the gap at 56%; it measured a different
+// four frames on a differently loaded box. The direction and the conclusion are the same.)
+// Deriving
 // the string from the active model means the help cannot disagree with the model again --
 // there is one place to change, and TestJobsHelpQuotesTheMeasuredCost pins that it is quoted.
 func jobsHelp(m memInfo) string {

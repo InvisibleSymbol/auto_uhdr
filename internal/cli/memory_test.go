@@ -35,8 +35,8 @@ func TestModelsReproduceTheirMeasurements(t *testing.T) {
 		m        memModel
 		measured map[int]float64 // jobs -> observed peak RSS, MiB
 	}{
-		{"stock GC", modelDefaultGC, map[int]float64{1: 2453.0, 2: 4332.8}},
-		{"tuned GC", modelTunedGC, map[int]float64{1: 1911.8, 2: 3114.9}},
+		{"stock GC", modelDefaultGC, map[int]float64{1: 2364.7, 2: 4538.8}},
+		{"tuned GC", modelTunedGC, map[int]float64{1: 1397.7, 2: 2553.3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for jobs, want := range tc.measured {
@@ -143,9 +143,9 @@ func TestAutoJobsDerivation(t *testing.T) {
 		{"2 GiB, 4 cpus", 2 * gibU, 4, modelDefaultGC, 1},
 		{"4 GiB, 4 cpus", 4 * gibU, 4, modelDefaultGC, 1},
 		{"6 GiB, 4 cpus", 6 * gibU, 4, modelDefaultGC, 2},
-		{"8 GiB, 4 cpus", 8 * gibU, 4, modelDefaultGC, 3},
+		{"8 GiB, 4 cpus", 8 * gibU, 4, modelDefaultGC, 2},
 		{"12 GiB, 8 cpus", 12 * gibU, 8, modelDefaultGC, 4},
-		{"16 GiB, 8 cpus", 16 * gibU, 8, modelDefaultGC, 6},
+		{"16 GiB, 8 cpus", 16 * gibU, 8, modelDefaultGC, 5},
 
 		// CPU-bound: memory would allow more, cores would not, and a job above the core count
 		// buys no throughput while still costing a full frame of RSS.
@@ -154,17 +154,18 @@ func TestAutoJobsDerivation(t *testing.T) {
 		{"32 GiB, 8 cpus", 32 * gibU, 8, modelDefaultGC, 8},
 		{"64 GiB, 1 cpu", 64 * gibU, 1, modelDefaultGC, 1},
 
-		// The tuned calibration buys real concurrency back on the same hardware.
+		// The tuned calibration buys real concurrency back on the same hardware: every one of
+		// these is at least as large as its stock-GC twin above, several of them double.
 		{"tuned 4 GiB, 4 cpus", 4 * gibU, 4, modelTunedGC, 2},
 		{"tuned 8 GiB, 4 cpus", 8 * gibU, 4, modelTunedGC, 4},
-		{"tuned 12 GiB, 8 cpus", 12 * gibU, 8, modelTunedGC, 7},
+		{"tuned 12 GiB, 8 cpus", 12 * gibU, 8, modelTunedGC, 8},
 		{"tuned 16 GiB, 8 cpus", 16 * gibU, 8, modelTunedGC, 8},
 
 		// Degenerate machines must still produce a runnable pool, never 0 or negative.
 		{"no memory at all", 0, 8, modelDefaultGC, 1},
 		{"one byte", 1, 8, modelDefaultGC, 1},
-		{"cpus unreported", 8 * gibU, 0, modelDefaultGC, 3},
-		{"cpus negative", 8 * gibU, -4, modelDefaultGC, 3},
+		{"cpus unreported", 8 * gibU, 0, modelDefaultGC, 2},
+		{"cpus negative", 8 * gibU, -4, modelDefaultGC, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := memInfo{avail: tc.avail, availKnown: true, cpus: tc.cpus, model: tc.model}
@@ -224,8 +225,11 @@ func TestAutoJobsNeverPlansPastTheBudget(t *testing.T) {
 
 // TestDefaultNeverPicksTheReviewsOOMJobCount is the finding itself, as a test. The review
 // measured `-j 4` OOM-killed on an 8 GB box (7478 MiB peak, "Out of memory: Killed process
-// 1688 (arw2uhdr)"); the shipped default of 2 already needed 4701 MiB there. No amount of free
-// memory on a machine that size may produce a default the model says will not fit.
+// 1688 (arw2uhdr)"); the shipped default of 2 already needed 4701 MiB there. Re-measured on
+// this tree the same run peaks at 7438.6 MiB and survives on an 8023 MiB machine -- which is
+// the same finding, not a refutation of it: 92.7% of the box, with whether it lives decided by
+// what else is resident. No amount of free memory on a machine that size may produce a default
+// the model says will not fit.
 func TestDefaultNeverPicksTheReviewsOOMJobCount(t *testing.T) {
 	const total = 8 * gibU // the review's box
 	for _, model := range []memModel{modelDefaultGC, modelTunedGC} {
@@ -300,18 +304,22 @@ func TestJobMemoryWarningNamesTheNumbers(t *testing.T) {
 // actual memory is "you will have nothing left"; over the machine's memory is "you will be
 // killed". Collapsing the two would either cry wolf or under-warn.
 func TestJobMemoryWarningDistinguishesTightFromFatal(t *testing.T) {
-	// 8 GiB free, -j 4: predicted 7.90 GiB. Over the 6.4 GiB budget, under the 8 GiB machine.
-	tight := jobMemoryWarning(4, mem(8*gibU, 8))
+	// 8 GiB free, -j 3: predicted 6.6 GiB. Over the 6.4 GiB budget, under the 8 GiB machine.
+	tight := jobMemoryWarning(3, mem(8*gibU, 8))
 	if tight == "" || strings.Contains(tight, "OOM") {
-		t.Errorf("-j 4 with 8 GiB free should warn about headroom, not an OOM kill: %q", tight)
+		t.Errorf("-j 3 with 8 GiB free should warn about headroom, not an OOM kill: %q", tight)
 	}
 	if !strings.Contains(tight, "nothing for anything else") {
-		t.Errorf("-j 4 with 8 GiB free: %q", tight)
+		t.Errorf("-j 3 with 8 GiB free: %q", tight)
 	}
-	// 4 GiB free, -j 4: predicted 7.90 GiB, nearly double what the machine has.
-	fatal := jobMemoryWarning(4, mem(4*gibU, 8))
+	// 8 GiB free, -j 4: predicted 8.7 GiB, more than the machine has at all.
+	fatal := jobMemoryWarning(4, mem(8*gibU, 8))
 	if !strings.Contains(fatal, "OOM") {
-		t.Errorf("-j 4 with 4 GiB free should predict an OOM kill: %q", fatal)
+		t.Errorf("-j 4 with 8 GiB free should predict an OOM kill: %q", fatal)
+	}
+	// 4 GiB free, -j 4: predicted 8.7 GiB, more than double what the machine has.
+	if msg := jobMemoryWarning(4, mem(4*gibU, 8)); !strings.Contains(msg, "OOM") {
+		t.Errorf("-j 4 with 4 GiB free should predict an OOM kill: %q", msg)
 	}
 }
 
@@ -383,7 +391,7 @@ func TestBatchJobsDefaultIsDerived(t *testing.T) {
 		want int
 	}{
 		{mem(64*gibU, 8), 8},
-		{mem(8*gibU, 4), 3},
+		{mem(8*gibU, 4), 2},
 		{mem(2*gibU, 8), 1},
 		{memInfo{availKnown: false, cpus: 16, model: modelDefaultGC}, fallbackJobs},
 	} {
@@ -543,7 +551,7 @@ func TestMibRendering(t *testing.T) {
 		{0, "0 MiB"},
 		{512 << 20, "512 MiB"},
 		{1 << 30, "1.0 GiB"},
-		{1880 << 20, "1.8 GiB"},
+		{2174 << 20, "2.1 GiB"},
 		{uint64(7457492) * kib, "7.1 GiB"},
 	} {
 		if got := mib(tc.in); got != tc.want {
