@@ -25,18 +25,52 @@ import (
 type ExitCode int
 
 // The published exit codes. The values are fixed; 1 is deliberately absent, so an exit 1 always
-// means an error escaped this mapping. Codes 3-8 ascend with the pipeline, which is what lets
-// batch pick the earliest failing stage when its pairs fail at different points.
+// means an error escaped this mapping.
+//
+// Codes 3-8 were assigned when the pipeline had six stages and they ascend with it. Registration
+// and base-highlight repair became stages later and run *between* lens and render, but the
+// contract is a scripting interface, so they took the next free values rather than renumbering
+// what shipped. Numeric order is therefore no longer pipeline order -- see [stageRank], which is
+// what batch sorts on when it picks the earliest failing stage.
 const (
-	ExitOK     ExitCode = 0 // success
-	ExitUsage  ExitCode = 2 // bad flags, unknown command, missing arguments
-	ExitInput  ExitCode = 3 // an input file is missing or unreadable
-	ExitDecode ExitCode = 4 // raw develop
-	ExitLens   ExitCode = 5 // embedded lens metadata
-	ExitRender ExitCode = 6 // HDR rendition
-	ExitEncode ExitCode = 7 // gain map + Ultra HDR container
-	ExitWrite  ExitCode = 8 // writing the output
+	ExitOK       ExitCode = 0  // success
+	ExitUsage    ExitCode = 2  // bad flags, unknown command, missing arguments
+	ExitInput    ExitCode = 3  // an input file is missing or unreadable
+	ExitDecode   ExitCode = 4  // raw develop
+	ExitLens     ExitCode = 5  // embedded lens metadata
+	ExitRender   ExitCode = 6  // HDR rendition
+	ExitEncode   ExitCode = 7  // gain map + Ultra HDR container
+	ExitWrite    ExitCode = 8  // writing the output
+	ExitRegister ExitCode = 9  // residual alignment of the raw to the JPEG grid
+	ExitBaseFix  ExitCode = 10 // highlight repair of the SDR base
 )
+
+// stageRank orders an exit code by where its stage sits in the pipeline, which numeric order
+// stopped doing once ExitRegister and ExitBaseFix were appended (see the const block). Lower is
+// earlier. Anything unrecognised sorts last, so a code this function has not been taught about
+// never displaces a real stage failure.
+func stageRank(c ExitCode) int {
+	switch c {
+	case ExitInput:
+		return 0
+	case ExitDecode:
+		return 1
+	case ExitLens:
+		return 2
+	case ExitRegister:
+		return 3
+	case ExitBaseFix:
+		return 4
+	case ExitRender:
+		return 5
+	case ExitEncode:
+		return 6
+	case ExitWrite:
+		return 7
+	default:
+		return 8
+	}
+}
 
 // ExitError pairs an exit code with an optional message for stderr.
 type ExitError struct {
@@ -66,6 +100,10 @@ func convertExit(err error) *ExitError {
 			code = ExitLens
 		case arw2uhdr.StageInput:
 			code = ExitInput
+		case arw2uhdr.StageRegister:
+			code = ExitRegister
+		case arw2uhdr.StageBaseFix:
+			code = ExitBaseFix
 		case arw2uhdr.StageRender:
 			code = ExitRender
 		case arw2uhdr.StageEncode:

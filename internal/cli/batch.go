@@ -203,14 +203,17 @@ func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Inp
 	return t
 }
 
-// note folds one failure's exit code into the tally, keeping the numerically lowest.
+// note folds one failure's exit code into the tally, keeping the earliest failing stage -- the
+// first thing worth fixing -- so that, unlike "whichever worker finished first", the result does
+// not depend on how the pool happened to schedule. A batch of 200 files reports the same code on
+// every run.
 //
-// The codes ascend with the pipeline (3 input, 4 decode, 5 lens, 6 render, 7 encode, 8 write),
-// so the lowest is the earliest stage to break -- the first thing worth fixing -- and, unlike
-// "whichever worker finished first", it does not depend on how the pool happened to schedule.
-// A batch of 200 files reports the same code on every run.
+// It compares [stageRank] rather than the codes themselves. The two agreed while the pipeline had
+// six stages and the codes ascended with it; ExitRegister (9) and ExitBaseFix (10) run between
+// lens and render but could not take values in that range without breaking the published contract,
+// so numeric order would now report a write failure as earlier than a registration failure.
 func (t *batchTally) note(code ExitCode) {
-	if t.code == ExitOK || code < t.code {
+	if t.code == ExitOK || stageRank(code) < stageRank(t.code) {
 		t.code = code
 	}
 }

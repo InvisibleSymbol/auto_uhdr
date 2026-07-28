@@ -3,7 +3,7 @@ BIN     := bin/arw2uhdr
 GO      ?= go
 export CGO_ENABLED=1
 
-.PHONY: all build tools test vet fmt lint check clean deps
+.PHONY: all build tools test vet fmt lint check clean deps nocgo
 
 all: build
 
@@ -34,8 +34,23 @@ lint:
 		(echo "golangci-lint not found: https://github.com/golangci/golangci-lint/releases" && false)
 	golangci-lint run ./...
 
+# LibRaw is genuinely required to decode a raw, but only internal/raw needs it: it hides
+# behind //go:build cgo with a stub that reports raw.ErrNoCGO, so the eleven pure-Go
+# packages (imaging, color, icc, gainmap, hdrbuild, sonylens, ultrahdr, register, basefix,
+# xmath) stay usable from a pure-Go program and cross-compile without a C toolchain.
+#
+# Nothing else stops one stray import from quietly poisoning them all again, which is how
+# this got broken the first time -- hence the cross-compile, which is what actually fails
+# when a cgo dependency creeps back in.
+nocgo:
+	CGO_ENABLED=0 $(GO) build ./...
+	CGO_ENABLED=0 $(GO) vet ./...
+	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build ./...
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build ./...
+	@echo "pure-Go build and cross-compiles ok"
+
 # Everything CI enforces.
-check: vet lint test
+check: vet lint nocgo test
 
 deps:
 	@echo "Debian/Ubuntu: sudo apt install libraw-dev pkg-config"

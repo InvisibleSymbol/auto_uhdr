@@ -112,11 +112,17 @@ message naming the flag, rather than being silently clamped downstream or coerce
 default.
 
 Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metadata · `6` render ·
-`7` encode · `8` write.
+`7` encode · `8` write · `9` registration · `10` base-highlight repair.
+
+Registration and base repair run between lens and render, but they became stages after `3`–`8`
+were published, so they took the next free values rather than renumbering a scripting contract.
+Numeric order is therefore no longer pipeline order — which only matters to `batch`, and it sorts
+on the stage, not the number.
 
 `batch` prints a summary counting converted, skipped and failed pairs separately, and propagates the
 per-pair exit code: it exits with the same code a single `convert` would have returned for the
-failure, so a missing JPEG and a full disk are distinguishable to a calling script.
+failure, so a missing JPEG and a full disk are distinguishable to a calling script. When pairs fail
+at different stages it reports the earliest one, so the same batch returns the same code every run.
 
 `batch` peaks at ~1.1 GiB of resident memory per job at 20 MP and runs ~10 s per image on a modern
 multi-core machine. That per-job figure is measured, not estimated: `wait4(2)`'s `ru_maxrss` (the

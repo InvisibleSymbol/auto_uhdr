@@ -160,7 +160,10 @@ func process(pr pair, tone toneParams, shipped arw2uhdr.Options) tiles {
 	must(err)
 	cp, err := sonylens.ReadARW(pr.arw)
 	must(err)
-	warped, err := conv.Corrector.Correct(ctx, img, pr.arw) // honours --lens / --vignetting
+	// The stage interfaces speak the library's public *arw2uhdr.Image; this tool works in
+	// *imaging.Image because it calls internal helpers (orient, fit, tonemapInvHLG) either
+	// side of them. The two are the same struct, so converting at each boundary is free.
+	warped, err := conv.Corrector.Correct(ctx, (*arw2uhdr.Image)(img), pr.arw) // honours --lens / --vignetting
 	must(err)
 
 	jpg, err := imaging.LoadImage(pr.jpg)
@@ -175,14 +178,15 @@ func process(pr pair, tone toneParams, shipped arw2uhdr.Options) tiles {
 	for i := range sdrLin.Pix {
 		sdrLin.Pix[i] = color.SRGBDecode(jpg.Pix[i])
 	}
-	rawA := warped.Resize(jpg.W, jpg.H)
+	rawA := (*imaging.Image)(warped).Resize(jpg.W, jpg.H)
 	if shipped.Register {
 		aff := register.Estimate(jpg, rawA, register.Options{})
 		rawA = aff.Apply(rawA, jpg.W, jpg.H)
 	}
 
-	hdr, err := conv.Renderer.Render(ctx, sdrLin, rawA) // --hdr-mode, --strength, --raw-lift, …
+	hdrPub, err := conv.Renderer.Render(ctx, (*arw2uhdr.Image)(sdrLin), (*arw2uhdr.Image)(rawA)) // --hdr-mode, --strength, --raw-lift, …
 	must(err)
+	hdr := (*imaging.Image)(hdrPub)
 
 	gmo := opts.GainMap(shipped)
 	gmo.ScaleFactor = 1 // full-res for the viz row
