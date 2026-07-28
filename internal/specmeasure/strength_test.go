@@ -98,7 +98,7 @@ func TestStrengthDialIsLiveOnRealScenes(t *testing.T) {
 		for _, s := range strengthSweep {
 			o := arw2uhdr.DefaultOptions()
 			o.Strength = s
-			hdr, err := arw2uhdr.New(o).Renderer.Render(ctx, sc.SDRLinear, sc.RawAligned)
+			hdr, err := sc.render(ctx, o)
 			if err != nil {
 				t.Fatalf("%s @ strength %.1f: render: %v", name, s, err)
 			}
@@ -231,7 +231,7 @@ func TestStrengthOneIsUnchangedOnRealScenes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		hdr, err := arw2uhdr.New(o).Renderer.Render(ctx, sc.SDRLinear, sc.RawAligned)
+		hdr, err := sc.render(ctx, o)
 		if err != nil {
 			t.Fatalf("%s: render: %v", name, err)
 		}

@@ -2,9 +2,13 @@ package opts
 
 import (
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/basefix"
+	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
@@ -62,7 +66,44 @@ func Warp(o arw2uhdr.Options) sonylens.WarpConfig {
 	}
 }
 
+// Register mirrors arw2uhdr.Options.registerOptions: the tuning the shipped [Registrar]
+// stage runs the estimator with. Zero fields stay zero, because register.Estimate fills in
+// its own defaults and copying those numbers here is how the two drift apart.
+//
+// o.Register itself is NOT reflected in the result — it is not a tuning knob but a
+// stage-presence switch, which the library expresses as a nil or non-nil
+// arw2uhdr.Converter.Registrar. A caller driving register directly has to test o.Register
+// for itself, exactly as it has to test o.Lens alongside [Warp].
+func Register(o arw2uhdr.Options) register.Options {
+	return register.Options{
+		WorkWidth: o.RegisterTuning.WorkWidth,
+		Patch:     o.RegisterTuning.Patch,
+		SearchRad: o.RegisterTuning.SearchRad,
+		GridX:     o.RegisterTuning.GridX,
+		GridY:     o.RegisterTuning.GridY,
+	}
+}
+
+// BaseFix mirrors arw2uhdr.Options.basefixOptions.
+//
+// Space and RawLinearLimit stay at their zero values, as they do in the library: neither
+// is knowable from Options alone, both are filled in per frame from the decoded file, and
+// basefix rejects an unset Space rather than assuming sRGB — which is the guard that
+// catches a caller who took this result and used it unmodified.
+func BaseFix(o arw2uhdr.Options) basefix.Options {
+	bo := basefix.DefaultOptions()
+	bo.Enabled = o.BaseFix
+	return bo
+}
+
 // HDRBuild mirrors arw2uhdr.Options.hdrOptions.
+//
+// Two fields it cannot fill in: Space and RawLinearLimit. Both come from the file rather
+// than from Options — the base JPEG's identified colour space and LibRaw's per-frame
+// linear limit — and the library sets them in HDRRenderer.ForScene, after the decode. This
+// function leaves Space at color.WorkingSpace (which is what an sRGB base resolves to, and
+// every base this project converts is one) and RawLinearLimit at 0, which hdrbuild reads
+// as "no measured limit, fall back to the built-in constant".
 func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 	ho := hdrbuild.DefaultOptions()
 	switch o.Mode {
@@ -74,6 +115,12 @@ func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 		ho.Mode = hdrbuild.ModeHighlight
 	}
 	ho.Strength = o.Strength
+	// 1.0, not hdrbuild's own 1.5: the shipped --mode highlight rendition ran at
+	// Options.Strength 1.0 meaning one stop of display lift, and HighlightStops 1 is what
+	// reproduces it (measured: 0 of 27360 samples differ from the pre-A9 rendition at
+	// Strength 1, against 13824 differing with 1.5). arw2uhdr.Options.hdrOptions carries
+	// the full argument, including why the correspondence holds at Strength 1 only.
+	ho.HighlightStops = 1.0
 	ho.Threshold = o.Threshold
 	ho.RampWidth = o.RampWidth
 	ho.MaxBoostStops = o.MaxBoost
@@ -81,30 +128,42 @@ func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 	ho.ChromaTrack = o.ChromaTrack
 	ho.BoostCurve = o.BoostCurve
 	ho.SynthLift = o.RawLift
+	ho.Space = color.WorkingSpace
 	return ho
 }
 
 // GainMap mirrors arw2uhdr.Options.gainmapOptions. Tools that visualize the map usually
 // override ScaleFactor to 1 so no detail is binned away.
 //
-// Note what is NOT set: [gainmap.Options.AppliedStrength] keeps gainmap's own default of 1
-// because the library leaves it there too. Wiring it to o.Strength is the library's call to
-// make, in the root package, and mirroring a fix that has not happened would make every tool
-// render something the CLI does not.
+// [gainmap.Options.AppliedStrength] is set from o.Strength, as the library now does: the
+// renderer has already scaled every gain by it, so the declared capacity has to be
+// normalised back or the multiplier cancels against a conforming renderer's weight. A tool
+// that left it at gainmap's default of 1 would render a strength dial the CLI does not have.
 func GainMap(o arw2uhdr.Options) gainmap.Options {
 	gmo := gainmap.DefaultOptions()
 	gmo.MultiChannel = o.GainMap == arw2uhdr.GainMapRGB
 	gmo.MaxBoostStops = o.MaxBoost
 	gmo.ScaleFactor = o.GainMapScale
 	gmo.NeutralizeHighlights = !o.NoNeutralize
+	gmo.AppliedStrength = o.Strength
+	gmo.Space = color.WorkingSpace
 	return gmo
 }
 
-// Encode mirrors arw2uhdr.Options.encodeOptions.
+// Encode mirrors arw2uhdr.Options.encodeOptions, including the synthesised sRGB ICC
+// profile the Ultra HDR spec asks the primary image to carry and a Sony camera JPEG does
+// not supply.
+//
+// One thing it cannot mirror: the library's encoder re-derives that profile from the base
+// JPEG's own evidence (icc.IdentifyJPEG) before handing it to ultrahdr.Encode, so an Adobe
+// RGB base is tagged Adobe RGB rather than sRGB. That decision needs the base bytes, which
+// an Options-to-Options resolver does not have. For every base this project converts — a
+// Sony JPEG, untagged, EXIF-sRGB — the two agree, which is what equiv_test.go checks.
 func Encode(o arw2uhdr.Options) ultrahdr.Options {
 	eo := ultrahdr.DefaultOptions()
 	if o.GainMapQuality > 0 {
 		eo.GainMapQuality = o.GainMapQuality
 	}
+	eo.ICCProfile = icc.SRGBProfile()
 	return eo
 }

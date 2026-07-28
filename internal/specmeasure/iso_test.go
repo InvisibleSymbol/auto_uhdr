@@ -30,7 +30,7 @@ func encodeScene(t *testing.T, o arw2uhdr.Options, eo ultrahdr.Options) ([]byte,
 	if err != nil {
 		t.Fatalf("%s: %v", isoScene, err)
 	}
-	hdr, err := arw2uhdr.New(o).Renderer.Render(ctx, sc.SDRLinear, sc.RawAligned)
+	hdr, err := sc.render(ctx, o)
 	if err != nil {
 		t.Fatalf("%s: render: %v", isoScene, err)
 	}

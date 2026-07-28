@@ -1,11 +1,12 @@
 package arw2uhdr_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"image"
-	"image/color"
+	stdcolor "image/color"
 	"image/jpeg"
 	"log/slog"
 	"math"
@@ -16,6 +17,8 @@ import (
 	"testing"
 
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/color"
+	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
@@ -50,7 +53,7 @@ func writeTinyJPEG(t *testing.T, path string, w, h int) {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{uint8(x * 8 % 256), uint8(y * 8 % 256), 200, 255})
+			img.Set(x, y, stdcolor.RGBA{uint8(x * 8 % 256), uint8(y * 8 % 256), 200, 255})
 		}
 	}
 	f, err := os.Create(path)
@@ -158,7 +161,7 @@ func writeRampJPEG(t *testing.T, path string, w, h int, clipRow float64) {
 		// the decoder emits scene-linear, so encode the JPEG with the matching sRGB transfer
 		s := uint8(math.Round(255 * srgbEncode(v)))
 		for x := range w {
-			img.Set(x, y, color.RGBA{s, s, s, 255})
+			img.Set(x, y, stdcolor.RGBA{s, s, s, 255})
 		}
 	}
 	f, err := os.Create(path)
@@ -464,4 +467,542 @@ func TestBoostCeilingTruncationIsReported(t *testing.T) {
 	if r := run(8.0); r != nil {
 		t.Errorf("reported truncation under a ceiling no sample reaches: %v", r)
 	}
+}
+
+// TestOutputCarriesAnICCProfile covers S3: the Ultra HDR spec requires the primary image to
+// carry an ICC profile and a Sony camera JPEG has none to inherit — it signals sRGB through
+// EXIF ColorSpace=1 / InteropIndex "R98", which is not a profile. The encoder therefore
+// synthesises one. Measured on the real samples the segment costs 2598 bytes (a 2580-byte
+// v2 profile plus the APP2 wrapper), 0.02% of a 12 MB output.
+func TestOutputCarriesAnICCProfile(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	writeTinyJPEG(t, jpg, 64, 48)
+
+	opts := arw2uhdr.DefaultOptions()
+	opts.Register = false
+	conv := arw2uhdr.New(opts)
+	conv.Decoder = fakeDecoder{w: 64, h: 48}
+	conv.Corrector = identityCorrector{}
+	if _, err := conv.Convert(context.Background(),
+		arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out}); err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := icc.ExtractProfile(data)
+	if err != nil {
+		t.Fatalf("no ICC profile on the primary image: %v", err)
+	}
+	if id := icc.IdentifyJPEG(data); id.Space != color.SRGB {
+		t.Errorf("the attached profile identifies as %v, want sRGB (%s)", id.Space, id)
+	}
+	if !bytes.Equal(prof, icc.SRGBProfile()) {
+		t.Errorf("attached %d profile bytes, want icc.SRGBProfile()'s %d", len(prof), len(icc.SRGBProfile()))
+	}
+	// Adding an APP2 segment shifts every MPF offset in the container; the file has to
+	// still parse as Ultra HDR and still decode as a JPEG.
+	if err := ultrahdr.Verify(data); err != nil {
+		t.Errorf("the ICC segment broke the container: %v", err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+		t.Errorf("the ICC segment broke the primary image: %v", err)
+	}
+}
+
+// TestBaseWithItsOwnProfileKeepsIt is the other half: a base that arrives tagged describes
+// the pixels that are actually there, so a synthesised profile must not overwrite it.
+func TestBaseWithItsOwnProfileKeepsIt(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	writeTinyJPEG(t, jpg, 64, 48)
+
+	p3, err := icc.Build(icc.BuildOptions{Space: color.DisplayP3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged, err := os.ReadFile(jpg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jpg, withICC(t, tagged, p3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := arw2uhdr.DefaultOptions()
+	opts.Register = false
+	conv := arw2uhdr.New(opts)
+	conv.Decoder = fakeDecoder{w: 64, h: 48}
+	conv.Corrector = identityCorrector{}
+	if _, err := conv.Convert(context.Background(),
+		arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out}); err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := icc.ExtractProfile(data)
+	if err != nil {
+		t.Fatalf("the base's own profile did not survive: %v", err)
+	}
+	if !bytes.Equal(got, p3) {
+		t.Errorf("output carries %d profile bytes, want the base's own %d", len(got), len(p3))
+	}
+	if bytes.Equal(got, icc.SRGBProfile()) {
+		t.Error("the base's Display P3 profile was replaced with the synthesised sRGB one")
+	}
+}
+
+// withICC splices an ICC_PROFILE APP2 segment in immediately after SOI. One segment is
+// enough for the sizes used here; the 65533-byte multi-chunk form is internal/icc's problem,
+// not this test's.
+func withICC(t *testing.T, jpg, profile []byte) []byte {
+	t.Helper()
+	const sig = "ICC_PROFILE\x00"
+	payload := make([]byte, 0, len(sig)+2+len(profile))
+	payload = append(payload, sig...)
+	payload = append(payload, 1, 1) // chunk 1 of 1
+	payload = append(payload, profile...)
+	if len(payload)+2 > 0xFFFF {
+		t.Fatalf("profile too large for a single APP2 segment (%d bytes)", len(payload))
+	}
+	var out []byte
+	out = append(out, jpg[:2]...) // SOI
+	out = append(out, 0xFF, 0xE2)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(payload)+2))
+	out = append(out, payload...)
+	return append(out, jpg[2:]...)
+}
+
+// convertRamp runs the shipped pipeline over a synthetic ramp pair and returns the Result.
+// clipRow < 1 clips the JPEG above that fraction of the height and gives the RAW real
+// headroom there; clipRow >= 1 leaves the pair unclipped and identical, which isolates the
+// display boost from highlight recovery.
+func convertRamp(t *testing.T, o arw2uhdr.Options, clipRow float64, headroom float32) *arw2uhdr.Result {
+	t.Helper()
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	o.Register = false // the synthetic pair is already aligned
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: headroom, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+
+	res, err := conv.Convert(context.Background(), arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	return res
+}
+
+// rampImages builds the scene-linear pair convertRamp feeds through the pipeline, as public
+// [arw2uhdr.Image] values, so a stage can be exercised on its own without the container in
+// the way. clip >= 1 leaves the two identical.
+func rampImages(w, h int, clip float64, headroom float32) (sdr, rawLin *arw2uhdr.Image) {
+	sdr = &arw2uhdr.Image{W: w, H: h, Pix: make([]float32, w*h*3)}
+	rawLin = &arw2uhdr.Image{W: w, H: h, Pix: make([]float32, w*h*3)}
+	for y := range h {
+		f := float64(y) / float64(h-1)
+		s, r := float32(f), float32(f)
+		if f > clip {
+			s, r = 1.0, headroom
+		}
+		for x := range w {
+			i := (y*w + x) * 3
+			for c := range 3 {
+				sdr.Pix[i+c], rawLin.Pix[i+c] = s, r
+			}
+		}
+	}
+	return sdr, rawLin
+}
+
+// TestStrengthZeroLeavesTheSDRUntouchedInEveryMode is review finding A9's regression, stated
+// at the renderer so it can be exact. Strength used to be stops in HDRHighlight and a
+// multiplier in HDRRaw, so Strength 0 meant "the SDR untouched" in one mode and "highlight
+// recovery anyway" in the other — 0.571 stops, measured on the sample set. Strength is one
+// multiplier now, and 0 has to leave every sample bit-for-bit where it was, in all three
+// modes, on a pair whose top quarter is clipped in the SDR and has 4x headroom in the RAW.
+func TestStrengthZeroLeavesTheSDRUntouchedInEveryMode(t *testing.T) {
+	for _, m := range []struct {
+		name string
+		mode arw2uhdr.HDRMode
+	}{
+		{"raw", arw2uhdr.HDRRaw},
+		{"highlight", arw2uhdr.HDRHighlight},
+		{"develop", arw2uhdr.HDRDevelop},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			o := arw2uhdr.DefaultOptions()
+			o.Mode, o.Strength = m.mode, 0
+			sdr, rawLin := rampImages(64, 64, 0.75, 4.0)
+			hdr, err := arw2uhdr.NewRawBoostRenderer(o).Render(context.Background(), sdr, rawLin)
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			diff, worst := 0, 0.0
+			for i := range sdr.Pix {
+				if hdr.Pix[i] != sdr.Pix[i] {
+					diff++
+					if s := float64(sdr.Pix[i]); s > 1e-6 {
+						worst = math.Max(worst, math.Abs(math.Log2(float64(hdr.Pix[i])/s)))
+					}
+				}
+			}
+			if diff != 0 {
+				t.Errorf("%d of %d samples moved at Strength 0, by up to %.4f stops", diff, len(sdr.Pix), worst)
+			}
+		})
+	}
+}
+
+// TestStrengthZeroDeclaresNoBoostEndToEnd is the container half of the same finding: a file
+// whose gain map still advertised headroom would push highlights on an HDR display however
+// flat the rendition was. 1e-6 rather than 0 because internal/gainmap floors the encoded
+// range there to avoid a degenerate min==max map; that is 2^1e-6 = 1.0000007x, and the
+// renderer's own output is exactly untouched (the test above).
+func TestStrengthZeroDeclaresNoBoostEndToEnd(t *testing.T) {
+	for _, m := range []struct {
+		name string
+		mode arw2uhdr.HDRMode
+	}{
+		{"raw", arw2uhdr.HDRRaw},
+		{"highlight", arw2uhdr.HDRHighlight},
+		{"develop", arw2uhdr.HDRDevelop},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			o := arw2uhdr.DefaultOptions()
+			o.Mode, o.Strength = m.mode, 0
+			if got := convertRamp(t, o, 0.75, 4.0).MaxBoostStops; got > 1e-6 {
+				t.Errorf("MaxBoostStops = %v at Strength 0, want no more than the 1e-6 encoding floor", got)
+			}
+		})
+	}
+}
+
+// TestHighlightStrengthCountsStopsAtThePlateau pins what --strength means in HDRHighlight.
+//
+// hdrbuild moved that mode's magnitude into Options.HighlightStops and defaults the field to
+// 1.5; [arw2uhdr.Options] pins it to 1.0 instead, because the rendition this package shipped
+// was one stop of display lift at Strength 1. The pair here is unclipped and identical, so the
+// recovery splice contributes exactly nothing (recovered == sdr) and the whole boost is the
+// display lift: Strength is then readable directly off MaxBoostStops. Measured over a clipped
+// ramp with nothing saturating, the pinned 1.0 matches the pre-A9 stops-valued Strength 1 in
+// 27360 of 27360 samples while hdrbuild's 1.5 differs in 13824 of them by up to 0.500 stops.
+func TestHighlightStrengthCountsStopsAtThePlateau(t *testing.T) {
+	for _, s := range []float64{0.5, 1.0, 2.0} {
+		o := arw2uhdr.DefaultOptions()
+		o.Mode, o.Strength = arw2uhdr.HDRHighlight, s
+		o.MaxBoost = 8 // above anything these settings reach, so nothing is clamped
+		res := convertRamp(t, o, 1.0, 0)
+		if math.Abs(res.MaxBoostStops-s) > 0.02 {
+			t.Errorf("Strength %v gave %.4f stops at the plateau, want %v (HighlightStops must stay pinned at 1.0)",
+				s, res.MaxBoostStops, s)
+		}
+	}
+}
+
+// TestOptionsValidateRejectsWhatThePipelineWouldHaveAbsorbed is review finding A4. Every case
+// below used to convert successfully and report success: hdrbuild floors a negative Strength
+// at 0, Clamp01 pulls Chroma back into range, gainmap raises a sub-1 ScaleFactor to 1, and
+// each resolver's default: branch turned an out-of-range enum into some arbitrary valid mode.
+// A NaN is worse than clamped — it compares false against every bound and propagates to
+// hdrgm:GainMapMax.
+func TestOptionsValidateRejectsWhatThePipelineWouldHaveAbsorbed(t *testing.T) {
+	valid := arw2uhdr.DefaultOptions()
+	with := func(f func(*arw2uhdr.Options)) arw2uhdr.Options {
+		o := arw2uhdr.DefaultOptions()
+		f(&o)
+		return o
+	}
+	inf := math.Inf(1)
+
+	for _, tc := range []struct {
+		name string
+		o    arw2uhdr.Options
+		want string // a substring the joined message must name; "" means the Options is valid
+	}{
+		{"defaults", valid, ""},
+		{"zero value", arw2uhdr.Options{}, "MaxBoost"},
+		{"strength negative", with(func(o *arw2uhdr.Options) { o.Strength = -5 }), "Strength = -5"},
+		{"strength at the float32 ceiling", with(func(o *arw2uhdr.Options) { o.Strength = 128 }), "Strength = 128"},
+		{"strength just under it", with(func(o *arw2uhdr.Options) { o.Strength = 127.999 }), ""},
+		{"strength NaN", with(func(o *arw2uhdr.Options) { o.Strength = math.NaN() }), "Strength is NaN"},
+		{"strength Inf", with(func(o *arw2uhdr.Options) { o.Strength = inf }), "Strength is +Inf"},
+		{"threshold above the luma domain", with(func(o *arw2uhdr.Options) { o.Threshold = 9 }), "Threshold = 9"},
+		{"threshold at 1 disables the boost, legally", with(func(o *arw2uhdr.Options) { o.Threshold = 1 }), ""},
+		{"threshold NaN", with(func(o *arw2uhdr.Options) { o.Threshold = math.NaN() }), "Threshold is NaN"},
+		{"ramp width negative", with(func(o *arw2uhdr.Options) { o.RampWidth = -0.1 }), "RampWidth = -0.1"},
+		{"max boost negative", with(func(o *arw2uhdr.Options) { o.MaxBoost = -1 }), "MaxBoost = -1"},
+		{"max boost zero", with(func(o *arw2uhdr.Options) { o.MaxBoost = 0 }), "MaxBoost = 0"},
+		{"chroma above 1", with(func(o *arw2uhdr.Options) { o.Chroma = 1.5 }), "Chroma = 1.5"},
+		{"boost curve negative", with(func(o *arw2uhdr.Options) { o.BoostCurve = -1 }), "BoostCurve = -1"},
+		{"raw lift negative", with(func(o *arw2uhdr.Options) { o.RawLift = -1 }), "RawLift = -1"},
+		{"gain-map scale zero", with(func(o *arw2uhdr.Options) { o.GainMapScale = 0 }), "GainMapScale = 0"},
+		{"gain-map scale past a 1x1 map", with(func(o *arw2uhdr.Options) { o.GainMapScale = 1 << 17 }), "GainMapScale = 131072"},
+		{"gain-map quality 0 selects the default", with(func(o *arw2uhdr.Options) { o.GainMapQuality = 0 }), ""},
+		{"gain-map quality above 100", with(func(o *arw2uhdr.Options) { o.GainMapQuality = 101 }), "GainMapQuality = 101"},
+		{"mode 99", with(func(o *arw2uhdr.Options) { o.Mode = arw2uhdr.HDRMode(99) }), "Mode = 99"},
+		{"mode -1", with(func(o *arw2uhdr.Options) { o.Mode = arw2uhdr.HDRMode(-1) }), "Mode = -1"},
+		{"lens 7", with(func(o *arw2uhdr.Options) { o.Lens = arw2uhdr.LensMode(7) }), "Lens = 7"},
+		{"gain-map mode 3", with(func(o *arw2uhdr.Options) { o.GainMap = arw2uhdr.GainMapMode(3) }), "GainMap = 3"},
+		{"demosaic -1", with(func(o *arw2uhdr.Options) { o.Demosaic = arw2uhdr.Demosaic(-1) }), "Demosaic = -1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.o.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil, want an error naming %q", tc.want)
+			}
+			if !errors.Is(err, arw2uhdr.ErrInvalidOptions) {
+				t.Errorf("Validate() = %v, does not wrap ErrInvalidOptions", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Validate() = %v, want a message naming %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestOptionsValidateReportsEveryProblemAtOnce: a joined error, not the first complaint, so a
+// caller fixing a configuration is not made to rediscover it one run at a time.
+func TestOptionsValidateReportsEveryProblemAtOnce(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	o.Strength, o.Threshold, o.MaxBoost = -5, math.NaN(), -1
+	o.Mode, o.GainMapScale = arw2uhdr.HDRMode(99), 0
+	err := o.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil")
+	}
+	for _, want := range []string{"Strength", "Threshold", "MaxBoost", "Mode", "GainMapScale"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("joined error omits %s:\n%v", want, err)
+		}
+	}
+	if n := strings.Count(err.Error(), "\n") + 1; n != 5 {
+		t.Errorf("joined error has %d lines, want one per problem (5):\n%v", n, err)
+	}
+}
+
+// TestConvertRejectsInvalidOptionsWithoutTouchingTheInput closes A4's actual hole: New cannot
+// return an error, so the check has to survive until Convert and fire before any work. The
+// input paths here do not exist, so reaching the decoder would produce a StageDecode error
+// instead — which is the failure mode this asserts against.
+func TestConvertRejectsInvalidOptionsWithoutTouchingTheInput(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.jpg")
+	for _, tc := range []struct {
+		name string
+		o    arw2uhdr.Options
+	}{
+		{"zero value", arw2uhdr.Options{}},
+		{"NaN threshold", func() arw2uhdr.Options {
+			o := arw2uhdr.DefaultOptions()
+			o.Threshold = math.NaN()
+			return o
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := arw2uhdr.Input{ARW: "does-not-exist.arw", JPEG: "does-not-exist.jpg", Output: out}
+			_, err := arw2uhdr.New(tc.o).Convert(context.Background(), in)
+			if err == nil {
+				t.Fatal("Convert() = nil error on invalid Options")
+			}
+			if !errors.Is(err, arw2uhdr.ErrInvalidOptions) {
+				t.Fatalf("Convert() = %v, want ErrInvalidOptions", err)
+			}
+			var se *arw2uhdr.StageError
+			if errors.As(err, &se) {
+				t.Errorf("Convert() reached stage %q before validating", se.Stage)
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("Convert() wrote %s despite invalid Options", out)
+			}
+		})
+	}
+}
+
+// cancellingEncoder finishes a real encode and only then cancels, standing in for a caller who
+// hits Ctrl-C while the container is being assembled. The stage itself succeeds, so nothing
+// downstream of it learns about the cancellation unless Convert asks.
+type cancellingEncoder struct {
+	inner  arw2uhdr.UltraHDREncoder
+	cancel context.CancelFunc
+}
+
+func (e cancellingEncoder) Encode(ctx context.Context, base []byte, sdr, hdr *arw2uhdr.Image) (arw2uhdr.EncodeResult, error) {
+	res, err := e.inner.Encode(ctx, base, sdr, hdr)
+	e.cancel()
+	return res, err
+}
+
+// TestCancellationDuringEncodeLeavesNoOutput is review finding A5. Every stage checked ctx on
+// entry and nothing checked it again, so a cancellation arriving during the longest step —
+// the encode — was invisible: Convert wrote the file and returned a nil error. The review
+// measured a 10,642,129-byte Ultra HDR left on disk by a conversion the caller had cancelled,
+// which --skip-existing would then treat as done.
+func TestCancellationDuringEncodeLeavesNoOutput(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	const clipRow = 0.75
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	o := arw2uhdr.DefaultOptions()
+	o.Register = false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+	conv.Encoder = cancellingEncoder{inner: conv.Encoder, cancel: cancel}
+
+	res, err := conv.Convert(ctx, arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Convert() = (%v, %v), want a context.Canceled error", res, err)
+	}
+	if res != nil {
+		t.Errorf("Convert() returned a Result alongside the cancellation: %+v", res)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("os.Stat(%s) = %v, want the output not to exist", out, err)
+	}
+	// The atomic write must not leave its scratch file behind either, on any exit path.
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != "in.jpg" {
+			t.Errorf("cancelled conversion left %s behind", e.Name())
+		}
+	}
+}
+
+// TestOutputIsWrittenAtomically: the destination is never observed truncated, and the scratch
+// file is gone by the time Convert returns. os.WriteFile truncated the destination up front,
+// so any failure after that point — cancellation, ENOSPC part-way through 13 MB, a kill —
+// left a partial JPEG that --skip-existing would accept as finished.
+func TestOutputIsWrittenAtomically(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	const clipRow = 0.75
+	writeRampJPEG(t, jpg, W, H, clipRow)
+
+	// Pre-existing content at the destination, to prove it is replaced rather than truncated
+	// and refilled: a failed run must leave the old file intact.
+	if err := os.WriteFile(out, []byte("previous output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	o := arw2uhdr.DefaultOptions()
+	o.Register = false
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: clipRow}
+	conv.Corrector = identityCorrector{}
+
+	res, err := conv.Convert(context.Background(), arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != res.OutputBytes {
+		t.Errorf("on-disk size %d != reported %d", len(data), res.OutputBytes)
+	}
+	if err := ultrahdr.Verify(data); err != nil {
+		t.Errorf("output is not a valid Ultra HDR: %v", err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Name() != "in.jpg" && e.Name() != "out.jpg" {
+			t.Errorf("scratch file %s survived the write", e.Name())
+		}
+	}
+	// The mode os.WriteFile would have produced, umask included.
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pi, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	oi, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oi.Mode().Perm() != pi.Mode().Perm() {
+		t.Errorf("output mode %v, want %v (the umask must still apply)", oi.Mode().Perm(), pi.Mode().Perm())
+	}
+}
+
+// TestCancellationBeforeRegistrationSkipsTheExpensiveInlineWork covers the two steps Convert
+// runs itself rather than through a stage — the resize and the affine estimate. They were the
+// only part of the pipeline with no cancellation check at all, and profiling put registration
+// at 46% of wall clock, so a cancelled batch used to pay for one of those in full.
+func TestCancellationBeforeRegistrationSkipsTheExpensiveInlineWork(t *testing.T) {
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "in.jpg")
+	out := filepath.Join(dir, "out.jpg")
+	const W, H = 64, 64
+	writeRampJPEG(t, jpg, W, H, 0.75)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	o := arw2uhdr.DefaultOptions() // Register stays on: it is the step being skipped
+	conv := arw2uhdr.New(o)
+	conv.Decoder = rampDecoder{w: W, h: H, headrm: 4.0, clipRow: 0.75}
+	// The corrector runs between the decode and the inline block, so cancelling here lands
+	// the pipeline exactly at the resize with no stage boundary left to catch it.
+	conv.Corrector = cancellingCorrector{cancel: cancel}
+	conv.Renderer = failingRenderer{}
+
+	_, err := conv.Convert(ctx, arw2uhdr.Input{ARW: "unused.arw", JPEG: jpg, Output: out})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Convert() = %v, want context.Canceled from the inline block", err)
+	}
+	if errors.Is(err, errRendererReached) {
+		t.Error("Convert() ran registration and the renderer after cancellation")
+	}
+}
+
+type cancellingCorrector struct{ cancel context.CancelFunc }
+
+func (c cancellingCorrector) Correct(_ context.Context, img *arw2uhdr.Image, _ string) (*arw2uhdr.Image, error) {
+	c.cancel()
+	return img, nil
+}
+
+var errRendererReached = errors.New("renderer reached")
+
+type failingRenderer struct{}
+
+func (failingRenderer) Render(context.Context, *arw2uhdr.Image, *arw2uhdr.Image) (*arw2uhdr.Image, error) {
+	return nil, errRendererReached
 }

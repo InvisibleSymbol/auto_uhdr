@@ -3,6 +3,7 @@ package opts
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -62,6 +63,14 @@ func equivOptions() []struct {
 	}
 }
 
+// pub and inner move an image across the root package's type boundary. [arw2uhdr.Image]
+// and [imaging.Image] are the same struct — the public one became a defined type rather
+// than an alias so `go doc` shows its fields and its len(Pix) == W*H*3 invariant (review
+// finding A6) — so the pointer conversion is exact, allocation-free, and checked by the
+// compiler: it stops compiling the moment the two structs stop matching.
+func pub(im *imaging.Image) *arw2uhdr.Image   { return (*arw2uhdr.Image)(im) }
+func inner(im *arw2uhdr.Image) *imaging.Image { return (*imaging.Image)(im) }
+
 // testPair returns an SDR-linear base and a RAW-linear frame of the same size, with
 // blown highlights in the raw that the SDR has clipped — the situation every mode is
 // meant to act on, so a mode difference actually shows up in the pixels.
@@ -88,7 +97,7 @@ func TestHDRBuildMatchesTheLibraryRenderer(t *testing.T) {
 	sdr, rawLin := testPair(64, 48)
 	for _, c := range equivOptions() {
 		t.Run(c.name, func(t *testing.T) {
-			want, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, sdr, rawLin)
+			want, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, pub(sdr), pub(rawLin))
 			if err != nil {
 				t.Fatalf("library renderer: %v", err)
 			}
@@ -136,16 +145,16 @@ func TestGainMapAndEncodeMatchTheLibraryEncoder(t *testing.T) {
 
 	for _, c := range equivOptions() {
 		t.Run(c.name, func(t *testing.T) {
-			hdr, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, sdr, rawLin)
+			hdr, err := arw2uhdr.NewRawBoostRenderer(c.o).Render(ctx, pub(sdr), pub(rawLin))
 			if err != nil {
 				t.Fatalf("renderer: %v", err)
 			}
-			want, err := arw2uhdr.NewGoEncoder(c.o).Encode(ctx, base, sdr, hdr)
+			want, err := arw2uhdr.NewGoEncoder(c.o).Encode(ctx, base, pub(sdr), hdr)
 			if err != nil {
 				t.Fatalf("library encoder: %v", err)
 			}
 
-			gm, meta, err := gainmap.Compute(sdr, hdr, GainMap(c.o))
+			gm, meta, err := gainmap.Compute(sdr, inner(hdr), GainMap(c.o))
 			if err != nil {
 				t.Fatalf("gainmap.Compute with opts.GainMap: %v", err)
 			}
@@ -232,7 +241,7 @@ func TestWarpMatchesTheLibraryCorrector(t *testing.T) {
 			if c.o.Lens == arw2uhdr.LensOff {
 				t.Skip("the corrector is disabled, so there is no warp config to compare")
 			}
-			want, err := arw2uhdr.NewEmbeddedLensCorrector(c.o).Correct(ctx, src.Clone(), p)
+			want, err := arw2uhdr.NewEmbeddedLensCorrector(c.o).Correct(ctx, pub(src.Clone()), p)
 			if err != nil {
 				t.Fatalf("library corrector: %v", err)
 			}
@@ -292,15 +301,28 @@ func TestRawMatchesTheLibraryDecoder(t *testing.T) {
 		seen[Raw(c.o)] = true
 		t.Run(c.name, func(t *testing.T) {
 			want, wmeta, err := arw2uhdr.NewLibRawDecoder(c.o).Decode(ctx, p)
-			if err != nil {
-				t.Fatalf("library decoder: %v", err)
+			got, gmeta, rerr := raw.Decode(p, Raw(c.o))
+			// Both sides call the same LibRaw. When neither can decode, there is no
+			// decoder to mirror and nothing this test can assert — that is the case in a
+			// build without cgo, where raw.Decode is a stub. Skipping only when BOTH fail
+			// keeps the drift check alive: a failure on one side alone is a disagreement,
+			// which is exactly what this test is for.
+			if err != nil && rerr != nil {
+				t.Skipf("no LibRaw decoder available (library: %v; raw.Decode: %v)", err, rerr)
 			}
-			got, gmeta, err := raw.Decode(p, Raw(c.o))
 			if err != nil {
-				t.Fatalf("raw.Decode with opts.Raw: %v", err)
+				t.Fatalf("library decoder: %v (raw.Decode with opts.Raw succeeded)", err)
 			}
-			if *gmeta != *wmeta {
-				t.Fatalf("metadata %+v, want %+v", *gmeta, *wmeta)
+			if rerr != nil {
+				t.Fatalf("raw.Decode with opts.Raw: %v (the library decoder succeeded)", rerr)
+			}
+			// gmeta is raw.Meta and wmeta is arw2uhdr.RawMeta: the same fields in the same
+			// order, but distinct types since the public one stopped being an alias, so
+			// they cannot be compared with ==. %+v prints field names, so equal strings
+			// mean equal fields AND the same set of them — a field added on one side only
+			// fails here, which a hand-written field-by-field comparison would not catch.
+			if g, w := fmt.Sprintf("%+v", *gmeta), fmt.Sprintf("%+v", *wmeta); g != w {
+				t.Fatalf("metadata %s, want %s", g, w)
 			}
 			if got.W != want.W || got.H != want.H {
 				t.Fatalf("size %dx%d, want %dx%d", got.W, got.H, want.W, want.H)
