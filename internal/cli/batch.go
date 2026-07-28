@@ -61,10 +61,6 @@ func runBatch(args []string) error {
 	if bf.jobs < 1 || bf.jobs > maxJobs {
 		return usageErr("-j %d out of range: must be in [1, %d]", bf.jobs, maxJobs)
 	}
-	// Before any work starts, and before the pairs are even walked, so the cost is on screen
-	// while there is still time to Ctrl-C it rather than after 40 minutes of a 200-image run.
-	// Silent when the count fits, which for the derived default is every time.
-	warnJobMemory(bf.jobs, mem)
 	opts, err := bf.conv.options()
 	if err != nil {
 		return err
@@ -83,7 +79,27 @@ func runBatch(args []string) error {
 			return &ExitError{Code: ExitWrite, Message: err.Error()}
 		}
 	}
-	fmt.Printf("batch: %d pair(s), %d job(s)\n", len(pairs), bf.jobs)
+	// A pool can never be wider than the work there is to do. -j 8 over three pairs starts
+	// three conversions and peaks at three jobs' worth of memory, so sizing and warning on the
+	// raw flag reported "8 job(s)" for a run that could only ever start three, and -- because
+	// the warning compares a predicted peak against MemAvailable -- announced a likely OOM kill
+	// for memory the run was never going to ask for. Measured on this box: `-j 8` over a
+	// directory holding one pair predicted 9.3 GiB and warned, while the run actually peaked at
+	// roughly one job's 1.4 GiB. A warning that cries wolf is one that gets ignored on the run
+	// that matters, and that warning is the whole of this tool's back-pressure.
+	//
+	// This is not the silent clamping of an explicit flag that jobMemoryWarning refuses to do:
+	// -j is honoured exactly as a ceiling on concurrency. There is simply no fourth pair for a
+	// fourth job to convert.
+	jobs := min(bf.jobs, len(pairs))
+
+	// After the walk, so the count above is the real one, but before a single conversion, so
+	// the cost is on screen while there is still time to Ctrl-C it rather than after 40 minutes
+	// of a 200-image run. Silent when the count fits, which for the derived default is every
+	// time. A run that found no pairs returned above and never reaches this: there is no memory
+	// question to answer about work that does not exist.
+	warnJobMemory(jobs, mem)
+	fmt.Printf("batch: %d pair(s), %d job(s)\n", len(pairs), jobs)
 
 	// Only now, with work about to start: the GC policy is for the conversions, and the
 	// flag-parsing and directory-walking above have no heap to speak of. Restored on the way
@@ -93,7 +109,7 @@ func runBatch(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, bf.jobs, bf.skip)
+	tally := runBatchPairs(ctx, arw2uhdr.New(opts), pairs, jobs, bf.skip)
 	fmt.Printf("batch: done (%s)\n", tally.summary())
 	warnBatchCompat(tally.sample)
 	return tally.exit()

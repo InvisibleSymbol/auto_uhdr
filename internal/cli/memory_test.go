@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -422,18 +423,40 @@ func TestBatchJobsDefaultIsDerived(t *testing.T) {
 	}
 }
 
+// unconvertablePairs creates n ARW+JPEG pairs that discoverPairs will find and Convert will
+// reject immediately. That is what makes the batch-level tests here cost milliseconds instead
+// of gigabytes: the pool, the warning and the tally all run for real, but no frame is ever
+// decoded.
+func unconvertablePairs(t *testing.T, n int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i := range n {
+		for _, ext := range []string{".ARW", ".JPG"} {
+			p := filepath.Join(dir, fmt.Sprintf("DSC%04d%s", i, ext))
+			if err := os.WriteFile(p, []byte("not an image"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return dir
+}
+
 // TestBatchExplicitJobsAreHonouredNotCapped is the back-pressure policy decision, pinned.
-// -j 1024 cannot fit on any machine this will ever run on (its predicted peak is ~1.8 TiB), so
+// -j 1024 cannot fit on any machine this will ever run on (its predicted peak is ~1.1 TiB), so
 // it must warn -- and it must still proceed, because silently substituting a different number
 // for the one the user typed is the failure mode this package keeps removing.
+//
+// The directory holds maxJobs pairs so that the requested count is genuinely the pool width;
+// with fewer pairs the effective count would be the pair count and the warning would rightly
+// be about that instead (see TestBatchPoolIsNeverWiderThanTheWork).
 func TestBatchExplicitJobsAreHonouredNotCapped(t *testing.T) {
-	dir := t.TempDir() // no pairs, so nothing is converted and no gigabytes are allocated
+	dir := unconvertablePairs(t, maxJobs)
 	buf := captureWarnings(t)
 
-	if err := runBatch([]string{"-j", strconv.Itoa(maxJobs), dir}); err != nil {
-		t.Fatalf("batch -j %d returned %v; an over-budget -j must be warned about, not refused",
-			maxJobs, err)
-	}
+	// Every pair fails to decode, so runBatch reports a failure exit; the assertion here is
+	// about the warning, not the conversions.
+	_ = runBatch([]string{"-j", strconv.Itoa(maxJobs), "-o", t.TempDir(), dir})
+
 	got := buf.String()
 	if !strings.Contains(got, fmt.Sprintf("-j %d", maxJobs)) {
 		t.Errorf("no warning naming the requested job count: %q", got)
@@ -442,6 +465,34 @@ func TestBatchExplicitJobsAreHonouredNotCapped(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("warning does not contain %q: %q", want, got)
 		}
+	}
+}
+
+// TestBatchPoolIsNeverWiderThanTheWork: -j is a ceiling on concurrency, and concurrency is
+// also bounded by how many pairs exist. Sizing the pool and the memory warning from the raw
+// flag made `-j 8` over a single pair predict a 9.3 GiB peak and announce a likely OOM kill,
+// for a run that peaked at roughly one job's worth. The warning is this tool's entire
+// back-pressure mechanism; one that fires on runs that were never at risk is one that gets
+// ignored on the run that is.
+func TestBatchPoolIsNeverWiderThanTheWork(t *testing.T) {
+	dir := unconvertablePairs(t, 1)
+	buf := captureWarnings(t)
+	_ = runBatch([]string{"-j", strconv.Itoa(maxJobs), "-o", t.TempDir(), dir})
+
+	if got := buf.String(); strings.Contains(got, "OOM") {
+		t.Errorf("a one-pair run warned about an OOM kill it could not have caused: %q", got)
+	}
+}
+
+// TestBatchNoPairsDoesNotWarnAboutMemory: a run with nothing to convert asks for no memory, so
+// it has nothing to warn about, however large a -j it was handed.
+func TestBatchNoPairsDoesNotWarnAboutMemory(t *testing.T) {
+	buf := captureWarnings(t)
+	if err := runBatch([]string{"-j", strconv.Itoa(maxJobs), t.TempDir()}); err != nil {
+		t.Fatalf("an empty batch returned %v, want nil", err)
+	}
+	if got := buf.String(); got != "" {
+		t.Errorf("a batch that found no pairs warned about memory: %q", got)
 	}
 }
 
