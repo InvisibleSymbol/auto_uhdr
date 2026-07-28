@@ -285,10 +285,12 @@ seven RX100M7 ARW + camera-JPEG sample pairs.
   !cgo` and so was never compiled by an ordinary `go test ./...`; it costs a
   measured 16 s for the whole tree, because without a decoder every real-data
   measurement skips.
-- The CI workflow gained the same four commands — and an honest header. It lives
-  under `ci/` rather than `.github/workflows/` for want of a `workflow` scope, so
-  no step in it has ever run: the file is a description of the intended gate, not
-  the gate itself.
+- The CI workflow gained the same four commands — and an honest header. It spent
+  most of this round under `ci/` rather than `.github/workflows/` for want of a
+  `workflow` scope, and so described the intended gate rather than being it; once
+  the pushing token gained that scope the file moved to `.github/workflows/ci.yml`
+  and now runs. Everything committed before the move was gated by `make check` and
+  developer discipline alone.
 
 ### Memory
 - `batch -j` defaults to a derived count rather than the constant 2. The default is

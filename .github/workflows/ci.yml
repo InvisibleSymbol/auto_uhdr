@@ -1,11 +1,10 @@
-# GitHub Actions workflow for arw2uhdr.
+# GitHub Actions workflow for arw2uhdr: the set `make check` runs, plus the pure-Go
+# build, test and cross-compiles.
 #
-# Committed here rather than at .github/workflows/ci.yml because the token used
-# to push this branch lacks the `workflow` scope; GitHub rejects the push outright
-# when a workflow file is added or changed without it. Until someone with that scope
-# moves the file, NOTHING IN THIS FILE RUNS -- `make check` is enforced by developer
-# discipline alone. To enable it:
-#     mkdir -p .github/workflows && git mv ci/github-actions-ci.yml .github/workflows/ci.yml
+# This lived at ci/github-actions-ci.yml until the token pushing the branch gained the
+# `workflow` scope -- GitHub rejects outright a push that adds or changes a file under
+# .github/workflows/ without it. Everything committed before that move was gated by
+# `make check` and developer discipline alone, not by anything automatic.
 name: ci
 
 on:

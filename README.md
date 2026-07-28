@@ -266,17 +266,16 @@ docs/                research notes and design
 
 ## CI
 
-`ci/github-actions-ci.yml` describes a GitHub Actions job that would run gofmt, `go vet`,
-golangci-lint, `go test -race` and a build with LibRaw installed, then repeat build/vet/test with
-`CGO_ENABLED=0` and cross-compile to `windows/arm64` and `darwin/arm64` — the same set `make check`
-runs.
+`.github/workflows/ci.yml` runs gofmt, `go vet`, golangci-lint, `go test -race` and a build with
+LibRaw installed, then repeats build/vet/test with `CGO_ENABLED=0` and cross-compiles to
+`windows/arm64` and `darwin/arm64` — the same set `make check` runs. It fires on pushes to `main`,
+`refactor` and `refactor-2`, and on every pull request.
 
-**Nothing in that file runs.** It is committed under `ci/` rather than `.github/workflows/` because
-the token used to push the branch lacks the `workflow` scope, and GitHub rejects a push that adds or
-changes a workflow file without it. Until someone with that scope moves it, `make check` is enforced
-by developer discipline alone and no commit on this repository has been gated by anything. To
-activate:
+The real-data measurements under `internal/specmeasure` need the RX100M7 sample pairs, which are not
+in the repository; without them those tests skip, so CI checks the code and not the numbers this
+README quotes. Those come from `make check` on a machine that has the samples.
 
-```
-mkdir -p .github/workflows && git mv ci/github-actions-ci.yml .github/workflows/ci.yml
-```
+The workflow lived at `ci/github-actions-ci.yml` until the token used to push this branch gained the
+`workflow` scope, because GitHub rejects a push that adds or changes a file under
+`.github/workflows/` without one. Every commit made before that move was gated by `make check` and
+developer discipline alone, not by anything automatic.
