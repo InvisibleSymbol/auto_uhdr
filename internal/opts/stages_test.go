@@ -10,6 +10,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
@@ -178,6 +179,47 @@ func TestWarpFollowsLensAndVignetting(t *testing.T) {
 	o.Lens = arw2uhdr.LensOff
 	if Warp(o).ApplyCA {
 		t.Error("LensOff produced ApplyCA; the mapping should follow LensDistortionCA only")
+	}
+}
+
+// Register is the mirror with a companion switch it deliberately does not carry, so both
+// halves need pinning: every tuning knob has to land on the correspondingly named field, and
+// o.Register has to stay out of the result. It is the same shape as the LensOff case above —
+// a caller who read an inert-looking result as "the stage is off" would be wrong twice.
+func TestRegisterCarriesEveryTuningKnob(t *testing.T) {
+	o := arw2uhdr.DefaultOptions()
+	// Five distinct non-default values, so two fields crossed in the mapping cannot agree.
+	o.RegisterTuning = arw2uhdr.RegisterTuning{WorkWidth: 900, Patch: 24, SearchRad: 5, GridX: 11, GridY: 7}
+
+	got := Register(o)
+	for _, c := range []struct {
+		name     string
+		got, exp int
+	}{
+		{"WorkWidth", got.WorkWidth, o.RegisterTuning.WorkWidth},
+		{"Patch", got.Patch, o.RegisterTuning.Patch},
+		{"SearchRad", got.SearchRad, o.RegisterTuning.SearchRad},
+		{"GridX", got.GridX, o.RegisterTuning.GridX},
+		{"GridY", got.GridY, o.RegisterTuning.GridY},
+	} {
+		if c.got != c.exp {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.exp)
+		}
+	}
+
+	// Unset knobs stay zero rather than being filled in here: register.Estimate resolves its
+	// own defaults, and copying those numbers into this package is how the two drift apart.
+	if def := Register(arw2uhdr.DefaultOptions()); def != (register.Options{}) {
+		t.Errorf("Register() at the shipped defaults = %+v, want the zero Options; the "+
+			"estimator's defaults are now written down in two places", def)
+	}
+
+	// o.Register is a stage-presence switch, which the library expresses as a nil
+	// Converter.Registrar. A tool driving register directly has to test it for itself, so it
+	// must not appear here — an off switch that half-works is worse than one that does not.
+	o.Register = false
+	if off := Register(o); off != got {
+		t.Errorf("Register(o) changed when o.Register went off: %+v vs %+v", off, got)
 	}
 }
 
