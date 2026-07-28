@@ -68,7 +68,7 @@ arw2uhdr convert --gainmap rgb photo.ARW      # per-channel gain map (coloured l
 arw2uhdr convert --strength 1.5 photo.ARW     # push the RAW-driven lift harder
 arw2uhdr convert --gainmap-scale 4 photo.ARW  # coarser gain map, smaller file
 arw2uhdr convert --verify --json photo.ARW    # machine-readable result + structural self-check
-arw2uhdr batch -j 2 -o out/ ~/Photos          # parallel batch
+arw2uhdr batch -o out/ ~/Photos               # parallel batch, -j sized from free RAM
 arw2uhdr extract-gainmap --lift photo_uhdr.jpg  # pull out the gain map, brightened to view
 ```
 
@@ -102,7 +102,8 @@ Key `convert` / `batch` flags:
 Per-command flags on top of those: `convert` takes `-o PATH` (default `<jpg-base>_uhdr.jpg`),
 `--skip-existing` (exit 0 without work if the output already exists), `--verify` (structurally check
 the file it just wrote) and `--json` (machine-readable result on stdout). `batch` takes `-j N`
-(parallel jobs, default 2), `-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
+(parallel jobs, defaulting to what this machine's free memory and core count allow — see below),
+`-o DIR` (default: next to each JPEG) and `--skip-existing`. `verify` and
 `inspect` each accept `-json` too — `verify` reports `{"file":…,"valid":…}`, `inspect` dumps the
 parsed lens profile. `extract-gainmap` takes `-o PATH` and `--lift`.
 
@@ -117,9 +118,21 @@ Exit codes: `0` ok · `2` usage · `3` input · `4` raw decode · `5` lens metad
 per-pair exit code: it exits with the same code a single `convert` would have returned for the
 failure, so a missing JPEG and a full disk are distinguishable to a calling script.
 
-`batch` uses ~1.5 GB RAM per job at 20 MP (scale `-j` accordingly) and runs ~10 s per image on a
-modern multi-core machine. `scripts/batch.sh` is a bash equivalent (bash + GNU
-find/sort/xargs; not POSIX sh).
+`batch` peaks at ~1.1 GiB of resident memory per job at 20 MP and runs ~10 s per image on a modern
+multi-core machine. That per-job figure is measured, not estimated: `wait4(2)`'s `ru_maxrss` (the
+kernel's own high-water mark, what `/proc/<pid>/status` calls `VmHWM`) over RX100M7 frames of
+5472×3648 = 19.96 MP. It scales with pixel count, so a 12 MP body costs roughly 60% of it and a
+60 MP one roughly triple. A whole 7-pair run at `-j 2` peaked at 2551 MiB.
+
+`-j` is therefore not a constant: its default is derived from `MemAvailable` in `/proc/meminfo` and
+`NumCPU`, whichever of the two allows fewer jobs, and falls back to 1 where `/proc/meminfo` cannot
+be read. A larger `-j` is still honoured: it is warned about, with the predicted peak and the
+machine's available memory both named, rather than silently reduced. For the duration of a batch the
+collector's heap growth target is lowered, which is what brings the per-job cost down to 1.1 GiB
+from the 2.1 GiB the stock GC needs; that is skipped if you have set `GOGC` or `GOMEMLIMIT`
+yourself, and the default `-j` is derived from the higher figure instead.
+
+`scripts/batch.sh` is a bash equivalent (bash + GNU find/sort/xargs; not POSIX sh).
 
 ## Library
 

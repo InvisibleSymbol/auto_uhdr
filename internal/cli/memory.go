@@ -374,9 +374,8 @@ func tuneGCForBatch() (restore func()) {
 // the GC that flag shipped with measures 2174 MiB, a 41.5% understatement, which is exactly
 // what made -j 4 sound reasonable. (The review put the gap at 56%; it measured a different
 // four frames on a differently loaded box. The direction and the conclusion are the same.)
-// Deriving
-// the string from the active model means the help cannot disagree with the model again --
-// there is one place to change, and TestJobsHelpQuotesTheMeasuredCost pins that it is quoted.
+// Deriving the string from the active model means the help cannot disagree with the model again
+// -- there is one place to change, and TestJobsHelpQuotesTheMeasuredCost pins that it is quoted.
 func jobsHelp(m memInfo) string {
 	return fmt.Sprintf("parallel jobs (default: derived from MemAvailable and NumCPU). "+
 		"Each job peaks at ~%s of RSS at 20 MP; a larger -j is honoured but warned about, not refused",
