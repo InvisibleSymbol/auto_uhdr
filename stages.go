@@ -299,7 +299,10 @@ type affineRegistrar struct {
 	log  *slog.Logger
 }
 
-func (r affineRegistrar) ForScene(s Scene) Registrar { r.log = s.Log; return r }
+// ForScene adopts the pipeline's logger. It goes through Scene.logger rather than taking
+// Scene.Log directly so that a Scene assembled by hand, which the doc's "never nil" promise
+// does not bind, cannot un-set a logger this stage already had.
+func (r affineRegistrar) ForScene(s Scene) Registrar { r.log = s.logger(); return r }
 
 func (r affineRegistrar) Register(ctx context.Context, ref, mov *Image) (*Image, Registration, error) {
 	if err := ctx.Err(); err != nil {
@@ -381,7 +384,7 @@ type goEncoder struct {
 // ForScene adopts the pipeline's logger and the base's measured colour space, so the
 // gain map's luminance is weighted by the primaries the base actually has.
 func (e goEncoder) ForScene(s Scene) UltraHDREncoder {
-	e.log = s.Log
+	e.log = s.logger()
 	if s.BaseSpace.Valid() {
 		e.space = s.BaseSpace
 		e.gm.Space = color.Space(s.BaseSpace)

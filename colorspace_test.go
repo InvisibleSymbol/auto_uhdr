@@ -37,7 +37,7 @@ func TestSpaceDecodeMatchesTheOldSRGBConstant(t *testing.T) {
 	// Every value an 8-bit JPEG sample can take, plus a fine sweep for the region either
 	// side of the curve's linear/power join at 0.04045 where an implementation difference
 	// would hide.
-	var vals []float32
+	vals := make([]float32, 0, 256+20001+4)
 	for i := range 256 {
 		vals = append(vals, float32(i)/255)
 	}

@@ -321,7 +321,7 @@ func (c *Converter) logger() *slog.Logger {
 func (c *Converter) run(ctx context.Context, arwPath string, baseJPEG []byte) (*Result, []byte, error) {
 	t0 := time.Now()
 	log := c.logger()
-	res := &Result{RegistrationSx: 1, RegistrationSy: 1}
+	res := &Result{}
 
 	rawImg, meta, err := c.Decoder.Decode(ctx, arwPath)
 	if err != nil {
@@ -380,6 +380,10 @@ func (c *Converter) run(ctx context.Context, arwPath string, baseJPEG []byte) (*
 		rawAligned = rawImg.Resize(jpg.W, jpg.H)
 	}
 
+	// Start from the identity so that a nil Registrar reports a scale of 1 rather than a
+	// scale of 0, which would read as "the raw was collapsed to a point" instead of
+	// "nothing was done"; identityRegistration is the one place that says what that is.
+	rg := identityRegistration()
 	if c.Registrar != nil {
 		reg := c.Registrar
 		if sr, ok := reg.(SceneRegistrar); ok {
@@ -392,10 +396,11 @@ func (c *Converter) run(ctx context.Context, arwPath string, baseJPEG []byte) (*
 		if err := validateStage(StageRegister, "registered image", out); err != nil {
 			return nil, nil, err
 		}
-		rawAligned, res.Registered = out, r.Applied
-		res.RegistrationSx, res.RegistrationSy = r.Sx, r.Sy
-		res.RegistrationOxFrac, res.RegistrationOyFrac = r.OxFrac, r.OyFrac
+		rawAligned, rg = out, r
 	}
+	res.Registered = rg.Applied
+	res.RegistrationSx, res.RegistrationSy = rg.Sx, rg.Sy
+	res.RegistrationOxFrac, res.RegistrationOyFrac = rg.OxFrac, rg.OyFrac
 
 	// The base is linearized after registration because the estimator is fitted against the
 	// JPEG's encoded pixels — see [Registrar] — and doing it here is what lets jpg die
