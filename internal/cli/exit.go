@@ -27,7 +27,7 @@ type ExitCode int
 // The published exit codes. The values are fixed; 1 is deliberately absent, so an exit 1 always
 // means an error escaped this mapping.
 //
-// Codes 3-8 were assigned when the pipeline had six stages and they ascend with it. Registration
+// Codes 3-8 were assigned when the pipeline had six failure points and they ascend with it. Registration
 // and base-highlight repair became stages later and run *between* lens and render, but the
 // contract is a scripting interface, so they took the next free values rather than renumbering
 // what shipped. Numeric order is therefore no longer pipeline order -- see [stageRank], which is

@@ -269,9 +269,11 @@ seven RX100M7 ARW + camera-JPEG sample pairs.
   holding the develop verbatim, and a pure-Go stub returning `ErrNoCGO`. The
   exported surface is identical in both modes down to the parameter names, so a
   caller compiles and links unchanged for any GOOS/GOARCH and fails at the point of
-  decoding with a message that names the cause. The eleven pure-Go packages
+  decoding with a message that names the cause. The ten pure-Go packages
   (imaging, color, icc, gainmap, hdrbuild, sonylens, ultrahdr, register, basefix,
-  opts, xmath) are usable from a pure-Go program. No implementation line changed:
+  xmath) are usable from a pure-Go program; opts, cli and specmeasure import
+  internal/raw and so reach the stub rather than avoiding it. No line of the
+  implementation changed:
   the split was verified by diffing the original file's body against the
   concatenation of the two new ones.
 - `make nocgo` enforces it and is wired into `make check`: a pure-Go build, vet,

@@ -16,7 +16,7 @@ import (
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
 
-// The pipeline is composed of five swappable stages. A caller can replace any of them on
+// The pipeline is composed of six swappable stages. A caller can replace any of them on
 // a [Converter] to plug in, e.g., custom raw handling, a different alignment strategy or
 // an alternative Ultra HDR generator, while reusing the rest of the pipeline.
 //

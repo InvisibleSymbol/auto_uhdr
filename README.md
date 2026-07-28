@@ -112,7 +112,7 @@ Key `convert` / `batch` flags:
 | `--lens` | distortion+ca | `distortion+ca`, `distortion`, or `off` |
 | `--vignetting` | off | apply Sony's radial vignetting profile to the raw. The correction is right — it reproduces darktable's to 4.44e-16 — but the camera JPEG has already had it applied, so this double-corrects by a further +0.43 to +0.81 stops at the corner. For a base that is *not* the camera JPEG |
 | `--source-space` | unknown | colour space of the base JPEG's pixels: `unknown`, `srgb`, `linear-srgb`, `display-p3`, `adobe-rgb`, or `bt2020`. `unknown` reads it from the file's ICC profile or EXIF, which is right for every camera JPEG; set it only when the file's own metadata is wrong |
-| `--base-fix` | off | rebuild the SDR base's clipped highlights from the raw. Costs +25-40% wall clock, and re-encodes the base JPEG (dropping its APP2/MPF segments), so the SDR view is no longer the camera's own bytes |
+| `--base-fix` | off | rebuild the SDR base's clipped highlights from the raw. Costs +38-40% wall clock (+25% allocation), and re-encodes the base JPEG (dropping its APP2/MPF segments), so the SDR view is no longer the camera's own bytes |
 | `--no-register` | off | skip residual registration (debug) |
 | `-v` | off | verbose progress to stderr |
 

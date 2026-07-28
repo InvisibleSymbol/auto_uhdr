@@ -35,9 +35,11 @@ lint:
 	golangci-lint run ./...
 
 # LibRaw is genuinely required to decode a raw, but only internal/raw needs it: it hides
-# behind //go:build cgo with a stub that reports raw.ErrNoCGO, so the eleven pure-Go
-# packages (imaging, color, icc, gainmap, hdrbuild, sonylens, ultrahdr, register, basefix,
-# xmath) stay usable from a pure-Go program and cross-compile without a C toolchain.
+# behind //go:build cgo with a stub that reports raw.ErrNoCGO, so the ten pure-Go packages
+# (imaging, color, icc, gainmap, hdrbuild, sonylens, ultrahdr, register, basefix, xmath)
+# stay usable from a pure-Go program and cross-compile without a C toolchain. Ten, not the
+# eleven this comment used to claim: internal/opts imports internal/raw to mirror its
+# option set, so it reaches the stub rather than avoiding it, as do cli and specmeasure.
 #
 # Nothing else stops one stray import from quietly poisoning them all again, which is how
 # this got broken the first time -- hence the cross-compile, which is what actually fails

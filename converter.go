@@ -20,7 +20,8 @@
 //
 // Facts that are only knowable per frame — the raw's linearity limit, the base JPEG's
 // colour space — reach the stages through a [Scene] rather than through [Options], via the
-// optional [SceneRenderer], [SceneEncoder] and [SceneRegistrar] interfaces.
+// optional [SceneRegistrar], [SceneBaseFixer], [SceneRenderer] and [SceneEncoder]
+// interfaces, listed here in the order the pipeline consults them.
 //
 // # Concurrency
 //

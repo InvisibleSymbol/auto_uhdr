@@ -209,7 +209,7 @@ func runBatchPairs(ctx context.Context, conv pairConverter, pairs []arw2uhdr.Inp
 // every run.
 //
 // It compares [stageRank] rather than the codes themselves. The two agreed while the pipeline had
-// six stages and the codes ascended with it; ExitRegister (9) and ExitBaseFix (10) run between
+// six failure points and the codes ascended with them; ExitRegister (9) and ExitBaseFix (10) run between
 // lens and render but could not take values in that range without breaking the published contract,
 // so numeric order would now report a write failure as earlier than a registration failure.
 func (t *batchTally) note(code ExitCode) {

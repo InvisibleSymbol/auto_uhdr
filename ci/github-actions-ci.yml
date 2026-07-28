@@ -45,7 +45,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-      # internal/raw hides LibRaw behind //go:build cgo so the eleven pure-Go packages stay
+      # internal/raw hides LibRaw behind //go:build cgo so the ten pure-Go packages stay
       # usable without a C toolchain. Only a cross-compile actually fails when a cgo
       # dependency creeps back into one of them, which is how this got broken the first time.
       #

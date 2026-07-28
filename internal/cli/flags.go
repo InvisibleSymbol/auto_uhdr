@@ -137,7 +137,7 @@ func (c *convertFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&c.sourceSpace, "source-space", opts.Spaces.Name(d.SourceSpace),
 		opts.Spaces.List()+" (colour space of the base JPEG's pixels; unknown reads it from the file's ICC profile or EXIF)")
 	fs.BoolVar(&c.baseFix, "base-fix", false,
-		"rebuild the SDR base's clipped highlights from the raw (+25-40% wall clock, and re-encodes the base JPEG, dropping its APP2/MPF segments)")
+		"rebuild the SDR base's clipped highlights from the raw (+38-40% wall clock, and re-encodes the base JPEG, dropping its APP2/MPF segments)")
 	fs.StringVar(&c.demosaic, "demosaic", opts.Demosaics.Name(d.Demosaic), opts.Demosaics.List())
 	fs.StringVar(&c.lens, "lens", opts.Lenses.Name(d.Lens), opts.Lenses.List())
 	fs.BoolVar(&c.vignetting, "vignetting", false,
