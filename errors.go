@@ -6,13 +6,20 @@ import "errors"
 type Stage string
 
 // The pipeline stages, in the order [Converter.Convert] runs them.
+//
+// StageRegister and StageBaseFix are newer than the rest: registration became a real
+// stage under review finding A2, and base repair arrived with [Options.BaseFix]. A front
+// end mapping stages to exit codes should give them their own, and must have a default
+// for a stage it does not recognise — a custom stage can report any name it likes.
 const (
-	StageDecode Stage = "decode" // raw develop
-	StageLens   Stage = "lens"   // embedded lens correction / metadata
-	StageInput  Stage = "input"  // reading/loading the SDR base JPEG
-	StageRender Stage = "render" // HDR rendition
-	StageEncode Stage = "encode" // gain map + Ultra HDR container
-	StageWrite  Stage = "write"  // writing the output file
+	StageDecode   Stage = "decode"   // raw develop
+	StageLens     Stage = "lens"     // embedded lens correction / metadata
+	StageInput    Stage = "input"    // reading/loading the SDR base JPEG
+	StageRegister Stage = "register" // residual alignment of the raw to the JPEG grid
+	StageBaseFix  Stage = "basefix"  // highlight repair of the SDR base
+	StageRender   Stage = "render"   // HDR rendition
+	StageEncode   Stage = "encode"   // gain map + Ultra HDR container
+	StageWrite    Stage = "write"    // writing the output file
 )
 
 // ErrNoLensProfile reports that an ARW parsed correctly but carries no embedded

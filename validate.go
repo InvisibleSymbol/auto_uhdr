@@ -119,6 +119,28 @@ func (o Options) Validate() error {
 		bad("Demosaic = %d, not one of DemosaicAHD(%d)..DemosaicLinear(%d)",
 			int(o.Demosaic), int(DemosaicAHD), int(DemosaicLinear))
 	}
+	// SpaceAuto is the zero value and means "identify it from the file", so it is legal;
+	// anything else has to name a space this package knows, or the base would be
+	// linearized through a transfer function that does not exist.
+	if o.SourceSpace != SpaceAuto && !o.SourceSpace.Valid() {
+		bad("SourceSpace = %d, not one of %v (or SpaceAuto)", uint8(o.SourceSpace), Spaces())
+	}
+
+	// The estimator raises anything below 1 to its own default, so a negative is not an
+	// error there — but it is a caller who meant something and did not get it.
+	rt := o.RegisterTuning
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"RegisterTuning.WorkWidth", rt.WorkWidth}, {"RegisterTuning.Patch", rt.Patch},
+		{"RegisterTuning.SearchRad", rt.SearchRad}, {"RegisterTuning.GridX", rt.GridX},
+		{"RegisterTuning.GridY", rt.GridY},
+	} {
+		if f.v < 0 {
+			bad("%s = %d, must be >= 0 (0 selects the default)", f.name, f.v)
+		}
+	}
 
 	return errors.Join(probs...)
 }

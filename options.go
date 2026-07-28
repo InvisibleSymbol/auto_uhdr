@@ -3,11 +3,13 @@ package arw2uhdr
 import (
 	"log/slog"
 
+	"github.com/invis/arw2uhdr/internal/basefix"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
@@ -86,9 +88,31 @@ type Options struct {
 	Demosaic Demosaic
 
 	// Lens correction
-	Lens       LensMode
-	Vignetting bool // experimental radial brightness correction (unvalidated scale)
-	Register   bool // residual registration of the RAW to the JPEG grid
+	Lens LensMode
+	// Vignetting applies Sony's embedded radial brightness profile (tag 0x7032) to the
+	// decoded RAW. Off by default, and it should stay off for this tool's own job.
+	//
+	// The correction itself is right: it reproduces darktable's implementation of the same
+	// tag to 4.44e-16 relative error, so the scale is no longer in question (review
+	// finding R5 — an earlier version of this comment called it "unvalidated", which was
+	// wrong). The reason not to use it is that the camera JPEG has ALREADY had it applied.
+	// Measured against the JPEG, log2(jpegLinear/raw) is flat to within 0.01-0.07 stops
+	// out to r=0.95, while this correction adds a further +0.43 to +0.81 stops at the
+	// corner: turning it on double-corrects, and the gain map then carries a bright rim
+	// that no scene produced.
+	//
+	// It stays available for a caller whose base image is NOT the camera JPEG — a
+	// synthetic base, or one built from the RAW itself — where nothing has corrected the
+	// vignette yet.
+	Vignetting bool
+	// Register removes the residual scale/translation between the decoded RAW's grid and
+	// the JPEG's. [New] turns it into the presence or absence of a [Registrar] stage;
+	// [RegisterTuning] tunes it.
+	Register bool
+	// RegisterTuning tunes the default [Registrar]. The zero value means the estimator's
+	// own defaults, which is what the shipped pipeline uses; it is here because
+	// registration is the most expensive step in the conversion and had no knobs at all.
+	RegisterTuning RegisterTuning
 
 	// HDR rendition
 	Mode HDRMode
@@ -149,9 +173,62 @@ type Options struct {
 	GainMapQuality int  // gain-map JPEG quality, 1..100
 	NoNeutralize   bool // disable neutralizing per-channel colour in clipped highlights (RGB maps)
 
+	// SourceSpace overrides the colour space the base JPEG's pixels are taken to be in.
+	// [SpaceAuto], the zero value, identifies it from the file: an embedded ICC profile
+	// first, then EXIF ColorSpace / InteropIndex, and sRGB as the last resort — logged,
+	// because assuming is not the same as knowing.
+	//
+	// Every JPEG this tool was built for declares sRGB that second way (all seven of the
+	// project's samples carry EXIF ColorSpace=1 with InteropIndex "R98" and no ICC
+	// profile), so this changes nothing for them. It exists because the pipeline used to
+	// linearize with the sRGB curve unconditionally, which silently tints the highlights
+	// of a Display P3 or Adobe RGB base (review finding S4). Set it when the file's own
+	// metadata is known to be wrong.
+	SourceSpace ColorSpace
+
+	// BaseFix reconstructs clipped highlights in the SDR base JPEG from the RAW, instead
+	// of passing the camera's own bytes through untouched. Off by default, deliberately.
+	//
+	// What it buys: a fully-clipped region whose 8-bit code spread is 0-1 values comes
+	// back spanning 12-35, so an SDR viewer sees structure where the camera wrote flat
+	// white. Measured over this project's seven samples it repairs 0.000%, 0.224%, 0.394%,
+	// 1.178%, 5.288%, 9.499% and 9.947% of the frame — which is also the honest answer to
+	// "how often does this matter": on one of the seven, not at all.
+	//
+	// What it costs, and why it is not the default:
+	//
+	//   - The base is no longer the camera's file. The premise of an Ultra HDR conversion
+	//     is that an SDR viewer sees exactly what the camera produced, and this breaks
+	//     that on purpose.
+	//   - It is not confined to the damage. 0.81%-6.21% of never-clipped pixels move too,
+	//     by a mean of 6.4-13.2 code values and by as much as 22-27, because the highlight
+	//     shoulder that makes room for the recovered range starts below the clipping point.
+	//     [BaseFixStats] reports this per image; look at it rather than assume.
+	//   - It re-encodes a 20 MP JPEG, which is real time, and JPEG metadata that cannot be
+	//     carried across is named in [BaseFixStats.DroppedSegments].
+	//
+	// The gain map is recomputed against the repaired base — that is not optional, and
+	// [BaseFixer] explains what happens if a caller wiring this by hand gets it wrong.
+	BaseFix bool
+
 	// Logger receives structured progress at Debug level. Defaults to a discard
 	// logger when nil.
 	Logger *slog.Logger
+}
+
+// RegisterTuning tunes the default [Registrar]'s estimator. Every zero field means "the
+// estimator's own default", so the zero value is the shipped configuration and a caller
+// can change one knob without restating the rest.
+//
+// These are the numbers behind the most expensive step in a conversion: registration
+// measured 10.78 s of 23.59 s wall clock and 1931 MiB of 2927 MiB allocated over a batch.
+// WorkWidth is the one that moves both — the estimate runs on a downsample of that width —
+// and the grid is what it costs per candidate offset.
+type RegisterTuning struct {
+	WorkWidth    int // downsample width for the estimate; 0 = 1400
+	Patch        int // patch size in working pixels; 0 = 40
+	SearchRad    int // search radius in working pixels; 0 = 8
+	GridX, GridY int // grid of patches; 0 = 20 x 13
 }
 
 // DefaultOptions returns the validated defaults.
@@ -193,6 +270,29 @@ func (o Options) warpConfig() sonylens.WarpConfig {
 		ApplyCA:         o.Lens == LensDistortionCA,
 		ApplyVignetting: o.Vignetting,
 	}
+}
+
+// registerOptions resolves [Options.RegisterTuning]. Zero fields are passed through as
+// zero rather than filled in here: register.Estimate substitutes its own defaults for
+// them, and copying those numbers into a second place is how the two drift apart.
+func (o Options) registerOptions() register.Options {
+	return register.Options{
+		WorkWidth: o.RegisterTuning.WorkWidth,
+		Patch:     o.RegisterTuning.Patch,
+		SearchRad: o.RegisterTuning.SearchRad,
+		GridX:     o.RegisterTuning.GridX,
+		GridY:     o.RegisterTuning.GridY,
+	}
+}
+
+// basefixOptions resolves the base-repair settings. Space and RawLinearLimit are left at
+// their zero values here and filled in per frame by [SceneBaseFixer.ForScene]: neither is
+// knowable before a file has been read, and basefix rejects an unknown Space rather than
+// assuming sRGB, which is exactly the guard that catches a caller who forgot.
+func (o Options) basefixOptions() basefix.Options {
+	bo := basefix.DefaultOptions()
+	bo.Enabled = o.BaseFix
+	return bo
 }
 
 func (o Options) hdrOptions() hdrbuild.Options {

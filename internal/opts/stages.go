@@ -2,11 +2,13 @@ package opts
 
 import (
 	"github.com/invis/arw2uhdr"
+	"github.com/invis/arw2uhdr/internal/basefix"
 	"github.com/invis/arw2uhdr/internal/color"
 	"github.com/invis/arw2uhdr/internal/gainmap"
 	"github.com/invis/arw2uhdr/internal/hdrbuild"
 	"github.com/invis/arw2uhdr/internal/icc"
 	"github.com/invis/arw2uhdr/internal/raw"
+	"github.com/invis/arw2uhdr/internal/register"
 	"github.com/invis/arw2uhdr/internal/sonylens"
 	"github.com/invis/arw2uhdr/internal/ultrahdr"
 )
@@ -64,7 +66,44 @@ func Warp(o arw2uhdr.Options) sonylens.WarpConfig {
 	}
 }
 
+// Register mirrors arw2uhdr.Options.registerOptions: the tuning the shipped [Registrar]
+// stage runs the estimator with. Zero fields stay zero, because register.Estimate fills in
+// its own defaults and copying those numbers here is how the two drift apart.
+//
+// o.Register itself is NOT reflected in the result — it is not a tuning knob but a
+// stage-presence switch, which the library expresses as a nil or non-nil
+// arw2uhdr.Converter.Registrar. A caller driving register directly has to test o.Register
+// for itself, exactly as it has to test o.Lens alongside [Warp].
+func Register(o arw2uhdr.Options) register.Options {
+	return register.Options{
+		WorkWidth: o.RegisterTuning.WorkWidth,
+		Patch:     o.RegisterTuning.Patch,
+		SearchRad: o.RegisterTuning.SearchRad,
+		GridX:     o.RegisterTuning.GridX,
+		GridY:     o.RegisterTuning.GridY,
+	}
+}
+
+// BaseFix mirrors arw2uhdr.Options.basefixOptions.
+//
+// Space and RawLinearLimit stay at their zero values, as they do in the library: neither
+// is knowable from Options alone, both are filled in per frame from the decoded file, and
+// basefix rejects an unset Space rather than assuming sRGB — which is the guard that
+// catches a caller who took this result and used it unmodified.
+func BaseFix(o arw2uhdr.Options) basefix.Options {
+	bo := basefix.DefaultOptions()
+	bo.Enabled = o.BaseFix
+	return bo
+}
+
 // HDRBuild mirrors arw2uhdr.Options.hdrOptions.
+//
+// Two fields it cannot fill in: Space and RawLinearLimit. Both come from the file rather
+// than from Options — the base JPEG's identified colour space and LibRaw's per-frame
+// linear limit — and the library sets them in HDRRenderer.ForScene, after the decode. This
+// function leaves Space at color.WorkingSpace (which is what an sRGB base resolves to, and
+// every base this project converts is one) and RawLinearLimit at 0, which hdrbuild reads
+// as "no measured limit, fall back to the built-in constant".
 func HDRBuild(o arw2uhdr.Options) hdrbuild.Options {
 	ho := hdrbuild.DefaultOptions()
 	switch o.Mode {
