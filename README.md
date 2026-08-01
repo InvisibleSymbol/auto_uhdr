@@ -4,13 +4,11 @@ Convert Sony **ARW + JPEG** pairs into **Ultra HDR** (JPEG_R) images. The camera
 byte-for-byte as the SDR base, the RAW drives highlight recovery, and a gain map makes highlights
 pop on HDR displays — while SDR screens still show the original JPEG, unchanged.
 
-Built for and validated on the Sony RX100M7, and designed to extend to other Sony bodies.
+Validated on the Sony RX100M7A.
 
 ![arw2uhdr showcase](docs/showcase.jpg)
 
-*Seven frames through the pipeline, one per column. Top to bottom: the camera JPEG, the gain map,
-the Ultra HDR result, and an SDR preview of it for non-HDR screens. The figure is itself a single
-Ultra HDR JPEG — see [`tools/showcase`](tools/showcase).*
+*The figure is itself a single Ultra HDR JPEG — see [`tools/showcase`](tools/showcase).*
 
 ## How it works
 
@@ -188,15 +186,10 @@ docs/                research notes and design
 
 ## Notes & limitations
 
-- Needs the full-resolution camera JPEG (shoot RAW+JPEG); the small preview embedded in the ARW is
-  too low-res to serve as the SDR base.
+- Needs the full-resolution camera JPEG (shoot RAW+JPEG);
 - Output is Ultra HDR v1 (`hdrgm` XMP + MPF), read by Android 14+, Chrome, Google Photos, and most
   gain-map-aware viewers. ISO 21496-1 is a possible future addition.
-- Lens correction is verified on the RX100M7; other bodies should work through the same parser but
-  are untested. Vignetting correction is parsed but off by default (its scale isn't validated yet).
+- Lens correction is verified on the RX100M7a; other bodies should work through the same parser but
+  are untested.
 - EXIF orientation (portrait shots) is preserved end-to-end.
 
-## CI
-
-`ci/github-actions-ci.yml` runs gofmt / vet / golangci-lint / `test -race` / build with LibRaw
-installed. Move it to `.github/workflows/ci.yml` to activate.
