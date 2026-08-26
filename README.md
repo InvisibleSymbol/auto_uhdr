@@ -1,3 +1,5 @@
+yes this is claude slop
+
 # arw2uhdr
 
 Convert Sony **ARW + JPEG** pairs into **Ultra HDR** (JPEG_R) images. The camera JPEG stays
